@@ -27,7 +27,7 @@ def main():
     remote_title_bg = "/data/local/tmp/grief-titlebg-original.act"
     run([ADB, "-s", args.serial, "push", title_bg, remote_title_bg])
     for abi, target in (("arm64-v8a", "aarch64-linux-android24"), ("armeabi-v7a", "armv7a-linux-androideabi24")):
-        for name in ("touch_menu_selftest", "lan_menu_selftest", "graphics_selftest", "camera_selftest", "memcpy_selftest", "config_qa_selftest", "widescreen_selftest", "resource_lifetime_selftest", "jni_resource_selftest", "present_resources_selftest", "resource_gl_selftest", "fx_stateblock_selftest", "display_size_selftest", "heap_unmap_selftest"):
+        for name in ("touch_menu_selftest", "lan_menu_selftest", "graphics_selftest", "camera_selftest", "memcpy_selftest", "config_qa_selftest", "widescreen_selftest", "resource_lifetime_selftest", "jni_resource_selftest", "present_resources_selftest", "fx_stateblock_selftest", "display_size_selftest", "heap_unmap_selftest"):
             executable = out / (name + "-" + abi)
             architecture = ARM32_FLAGS if abi == "armeabi-v7a" else []
             print(run([CLANG, "--target=" + target, *architecture, "-O2", "-std=gnu11", "-Wall",

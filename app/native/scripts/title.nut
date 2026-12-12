@@ -25,10 +25,36 @@ this.Init = function() {
     if ("collectgarbage" in getroottable()) ::collectgarbage();
 };
 
+// Update dispatches funcUpdate. Update1 is the original b0 reader; Update2 is
+// the lap continuation screen. Do not consume requests in Update/intro/fades.
+this.Port_titleInputUpdate <- this.Update1;
+this.Update1 = function() {
+    local curtain = FaderAct.global.curtain;
+    local command = 0;
+    if (!::PortMenu(6, 0) && frontFaderAlpha <= 0.0 && !(curtain.visible && curtain.alpha > 0.0))
+        command = ::PortMenu(13, 0);
+    local confirm = inputAll.b0, vertical = inputAll.y;
+    if (command) {
+        // Continue can add a row after the first lap. Exit is always last,
+        // independently of the data language and its translated sprites.
+        selector.cursor = command == 1 ? 0 : itemImage.len() - 1;
+        selector.intervalCount = 0;
+        inputAll.y = 0;
+        inputAll.b0 = 1;
+    }
+    try { Port_titleInputUpdate(); }
+    catch (error) {
+        if (command) { inputAll.b0 = confirm; inputAll.y = vertical; }
+        throw error;
+    }
+    if (command) { inputAll.b0 = confirm; inputAll.y = vertical; }
+};
+
 this.Port_titleUpdate <- this.Update;
 this.Update = function() {
     Port_titleLayout();
     if (::PortMenu(9, 0)) title_cloud.visible = false;
+    if (funcUpdate == Port_titleInputUpdate) funcUpdate = Update1;
     if (::PortMenu(6, 0)) ::PortHostMenuInput.call(this, Port_titleUpdate);
     else Port_titleUpdate();
     local bg = TitleBGAct;

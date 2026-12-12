@@ -170,13 +170,13 @@ EXPORT(D3DXMatrixRotationYawPitchRoll, 4)
 EXPORT(D3DXMatrixRotationQuaternion, 2) { matrix_rotation_quaternion(matrix(ARG(0)), quat_read(ARG(1))); return ARG(0); }
 
 EXPORT(D3DXQuaternionRotationAxis, 3) { quat_write(ARG(0), quaternion_axis(v3_read(ARG(1)), farg(2))); return ARG(0); }
-EXPORT(D3DXQuaternionMultiply, 3) { quat_write(ARG(0), quaternion_multiply(quat_read(ARG(1)), quat_read(ARG(2)))); return ARG(0); }
+EXPORT(D3DXQuaternionMultiply, 3) { quat_write(ARG(0), quaternion_multiply(quat_read(ARG(2)), quat_read(ARG(1)))); return ARG(0); }
 
 EXPORT(D3DXQuaternionRotationYawPitchRoll, 4)
 {
     quat value = quaternion_multiply(
-        quaternion_multiply(quaternion_axis((v3){0, 0, 1}, farg(3)), quaternion_axis((v3){1, 0, 0}, farg(2))),
-        quaternion_axis((v3){0, 1, 0}, farg(1)));
+        quaternion_axis((v3){0, 1, 0}, farg(1)),
+        quaternion_multiply(quaternion_axis((v3){1, 0, 0}, farg(2)), quaternion_axis((v3){0, 0, 1}, farg(3))));
     quat_write(ARG(0), value);
     return ARG(0);
 }
@@ -185,7 +185,8 @@ EXPORT(D3DXQuaternionNormalize, 2)
 {
     quat q = quat_read(ARG(1));
     float length = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-    if (length > 0) { q.x /= length; q.y /= length; q.z /= length; q.w /= length; }
+    if (length == 0.0f) q = (quat){-NAN, -NAN, -NAN, -NAN};
+    else { q.x /= length; q.y /= length; q.z /= length; q.w /= length; }
     quat_write(ARG(0), q);
     return ARG(0);
 }
@@ -195,7 +196,8 @@ EXPORT(D3DXQuaternionInverse, 2)
     quat q = quat_read(ARG(1));
     float norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
     quat result = {0, 0, 0, 0};
-    if (norm > 0) result = (quat){-q.x / norm, -q.y / norm, -q.z / norm, q.w / norm};
+    if (norm == 0.0f) result = (quat){-NAN, -NAN, -NAN, -NAN};
+    else result = (quat){-q.x / norm, -q.y / norm, -q.z / norm, q.w / norm};
     quat_write(ARG(0), result);
     return ARG(0);
 }
@@ -249,13 +251,14 @@ EXPORT(D3DXVec2Normalize, 2)
 }
 
 EXPORT(D3DXVec3Normalize, 2) { v3_write(ARG(0), v3_normalize(v3_read(ARG(1)))); return ARG(0); }
-EXPORT(D3DXVec3Transform, 3) { v4_write(ARG(0), transform4(v4_read(ARG(1)), matrix(ARG(2)))); return ARG(0); }
+EXPORT(D3DXVec3Transform, 3) { v4_write(ARG(0), transform4((v4){v3_read(ARG(1)).x, v3_read(ARG(1)).y, v3_read(ARG(1)).z, 1.0f}, matrix(ARG(2)))); return ARG(0); }
 
 EXPORT(D3DXVec3TransformCoord, 3)
 {
     v3 input = v3_read(ARG(1));
     v4 value = transform4((v4){input.x, input.y, input.z, 1.0f}, matrix(ARG(2)));
-    if (value.w != 0) { value.x /= value.w; value.y /= value.w; value.z /= value.w; }
+    if (value.w == 0.0f) value.x = value.y = value.z = -NAN;
+    else { value.x /= value.w; value.y /= value.w; value.z /= value.w; }
     v3_write(ARG(0), (v3){value.x, value.y, value.z});
     return ARG(0);
 }
@@ -292,7 +295,8 @@ EXPORT(D3DXVec3TransformCoordArray, 6)
     for (uint32_t i = 0; i < ARG(5); ++i) {
         v3 input = v3_read(ARG(2) + i * ARG(3));
         v4 value = transform4((v4){input.x, input.y, input.z, 1.0f}, matrix(ARG(4)));
-        if (value.w != 0) { value.x /= value.w; value.y /= value.w; value.z /= value.w; }
+        if (value.w == 0.0f) value.x = value.y = value.z = -NAN;
+        else { value.x /= value.w; value.y /= value.w; value.z /= value.w; }
         v3_write(ARG(0) + i * ARG(1), (v3){value.x, value.y, value.z});
     }
     return ARG(0);
@@ -348,8 +352,7 @@ EXPORT(D3DXMatrixInverse, 3)
         int pivot = col;
         for (int row = col + 1; row < 4; ++row)
             if (fabs(work[row][col]) > fabs(work[pivot][col])) pivot = row;
-        if (fabs(work[pivot][col]) < 1e-20) {
-            if (ARG(1)) *(float *)GPTR(ARG(1)) = 0.0f;
+        if (work[pivot][col] == 0.0) {
             return 0;
         }
         if (pivot != col) {
@@ -366,9 +369,11 @@ EXPORT(D3DXMatrixInverse, 3)
             for (int k = 0; k < 8; ++k) work[row][k] -= factor * work[col][k];
         }
     }
+    float det = (float)determinant;
+    if (det == 0.0f) return 0;
     float *out = matrix(ARG(0));
     for (int row = 0; row < 4; ++row) for (int col = 0; col < 4; ++col) out[row * 4 + col] = (float)work[row][col + 4];
-    if (ARG(1)) *(float *)GPTR(ARG(1)) = (float)determinant;
+    if (ARG(1)) *(float *)GPTR(ARG(1)) = det;
     return ARG(0);
 }
 
@@ -386,7 +391,8 @@ EXPORT(D3DXPlaneFromPoints, 4)
     v3 a = v3_read(ARG(1)), b = v3_read(ARG(2)), c = v3_read(ARG(3));
     v3 normal = v3_cross(v3_sub(b, a), v3_sub(c, a));
     float length = v3_length(normal);
-    if (length > 0) normal = v3_scale(normal, 1.0f / length);
+    if (length == 0.0f) normal = (v3){-NAN, -NAN, -NAN};
+    else normal = v3_scale(normal, 1.0f / length);
     v4_write(ARG(0), (v4){normal.x, normal.y, normal.z, -v3_dot(normal, a)});
     return ARG(0);
 }
@@ -399,10 +405,11 @@ EXPORT(D3DXMatrixTransformation, 7)
     v3 rotation_center = ARG(4) ? v3_read(ARG(4)) : (v3){0, 0, 0};
     matrix_translation(operation, -scaling_center.x, -scaling_center.y, -scaling_center.z);
     matrix_multiply(temporary, out, operation); memcpy(out, temporary, 64);
-    if (ARG(2)) { matrix_rotation_quaternion(operation, quat_read(ARG(2))); matrix_multiply(temporary, out, operation); memcpy(out, temporary, 64); }
+    if (ARG(2)) { quat q = quat_read(ARG(2)); q.x = -q.x; q.y = -q.y; q.z = -q.z; matrix_rotation_quaternion(operation, q); matrix_multiply(temporary, out, operation); memcpy(out, temporary, 64); }
     matrix_identity(operation);
     if (ARG(3)) { v3 scale = v3_read(ARG(3)); operation[0] = scale.x; operation[5] = scale.y; operation[10] = scale.z; }
     matrix_multiply(temporary, out, operation); memcpy(out, temporary, 64);
+    if (ARG(2)) { matrix_rotation_quaternion(operation, quat_read(ARG(2))); matrix_multiply(temporary, out, operation); memcpy(out, temporary, 64); }
     matrix_translation(operation, scaling_center.x - rotation_center.x, scaling_center.y - rotation_center.y, scaling_center.z - rotation_center.z);
     matrix_multiply(temporary, out, operation); memcpy(out, temporary, 64);
     if (ARG(5)) { matrix_rotation_quaternion(operation, quat_read(ARG(5))); matrix_multiply(temporary, out, operation); memcpy(out, temporary, 64); }

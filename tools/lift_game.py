@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import struct
 import sys
 
@@ -37,6 +38,15 @@ class CheckedLifter(Lifter):
         return predicates.get(condition, condition)
 
     def lift_instruction(self, instruction):
+        self._begin_instruction(instruction)
+        try:
+            return self._checked_instruction(instruction)
+        finally:
+            self._address16 = False
+            self._math_memory = False
+            self._safe_mmx_memory = False
+
+    def _checked_instruction(self, instruction):
         mnemonic = instruction.mnemonic.split()[-1]
         if mnemonic in ("pusha", "pushaw"):
             return ["{ uint32_t _pusha_sp = esp; "
@@ -47,18 +57,16 @@ class CheckedLifter(Lifter):
                     "SET_LO16(ebp, POP16_VAL(esp)); esp += 2; "
                     "SET_LO16(ebx, POP16_VAL(esp)); SET_LO16(edx, POP16_VAL(esp)); "
                     "SET_LO16(ecx, POP16_VAL(esp)); SET_LO16(eax, POP16_VAL(esp));"]
-        if mnemonic in ("fnsave", "fsave", "frstor"):
-            text = instruction.mnemonic + " " + instruction.op_str
-            return [f"void_lift_trap(0x{instruction.address:08X}u, {json.dumps(text)}); "
-                    f"/* 0x{instruction.address:08X}: {text} */"]
+        if mnemonic in ("fnclex", "fclex", "fninit", "finit", "fnstenv", "fstenv", "fldenv", "fnsave", "fsave", "frstor"):
+            return super().lift_instruction(instruction)
         if mnemonic == "pause":
             # Spin-wait hint. The spinning loop's back edge already yields the machine.
             return [f"/* pause */ /* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
         if mnemonic in ("fprem", "fprem1"):
             if instruction.operands:
                 return [f'void_lift_trap(0x{instruction.address:08X}u, "unsupported FPREM operands");']
-            return [f"void_fpu_remainder(0x{instruction.address:08X}u, {int(mnemonic == 'fprem1')}); "
-                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */"]
+            return [f"{{ g_st_i64[0] = 0; /* invalidate FILD shadow */ void_fpu_remainder(0x{instruction.address:08X}u, {int(mnemonic == 'fprem1')}); "
+                    f"/* 0x{instruction.address:08X}: {instruction.mnemonic} {instruction.op_str} */ }}"]
         if mnemonic in ("movsb", "movsw", "movsd"):
             prefixes = []
             for byte in instruction.bytes:
@@ -345,22 +353,34 @@ def collect_functions(binary, catalog, extra_entries=(), *, label="Game", max_en
 
 def emit_functions(generated, imports, decoder, functions, *, label="Game",
                    header_name="recomp_funcs.h", chunk_prefix="recomp", additional_entries=(), direct_hooks=None,
-                   callsite_hooks=None):
-    """Emit explicit source lists; names are full live VAs for cross-module calls."""
+                   callsite_hooks=None, vcall_hooks=None):
+    """Emit explicit source lists; names are full live VAs for cross-module calls.
+
+    vcall_hooks maps an indirect-call site VA to a native void(void) function.
+    The site calls that hook directly. The guest comment stays so a scanner can
+    still see the original instruction. There is no legacy ICALL fallback (S5).
+    """
     generated.mkdir(parents=True, exist_ok=True)
     addresses = sorted(functions)
     all_addresses = sorted(set(functions) | set(additional_entries))
     names = {a: f"sub_{a:08X}" for a in all_addresses}
     hooks = direct_hooks or {}
     site_hooks = callsite_hooks or {}
+    vhooks = vcall_hooks or {}
     hook_counts = {address: 0 for address in hooks}
     site_counts = {address: 0 for address in site_hooks}
+    vcall_counts = {address: 0 for address in vhooks}
+    vcall_res = {
+        site: re.compile(rf"RECOMP_ICALL\((.*?)\);( /\* 0x{site:08X}: call[^*]*\*/)")
+        for site in vhooks
+    }
     lifter = CheckedLifter(iat_map=imports, lifted=set(all_addresses),
                            precise_sbb=True, precise_carry=True)
     header = ["#pragma once", '#include "recomp_types.h"',
               "void void_lift_trap(uint32_t address, const char *instruction);"]
     header += [f"void {hook}(void);" for hook, expected in hooks.values()]
     header += [f"void {hook}(void);" for target, hook in site_hooks.values()]
+    header += [f"void {hook}(void);" for hook in vhooks.values()]
     header += [f"void {names[a]}(void);" for a in all_addresses]
     (generated / header_name).write_text("\n".join(header) + "\n")
     emitted = 0
@@ -398,6 +418,14 @@ def emit_functions(generated, imports, decoder, functions, *, label="Game",
                 replacements = body.count(original)
                 body = body.replace(original, replacement)
                 site_counts[site] += replacements
+            for site, hook in vhooks.items():
+                marker = f"/* 0x{site:08X}: call"
+                if marker not in body:
+                    continue
+                def _vcall_sub(match, hook=hook):
+                    return f"RECOMP_CALL({hook});{match.group(2)}"
+                body, replacements = vcall_res[site].subn(_vcall_sub, body)
+                vcall_counts[site] += replacements
             bodies.append(body)
             emitted += len(instructions)
             if "void_lift_trap(" in body:
@@ -415,6 +443,11 @@ def emit_functions(generated, imports, decoder, functions, *, label="Game",
     for site, (target, hook) in site_hooks.items():
         if site_counts[site] != 1:
             raise ValueError(f"Call-site hook {hook}: expected one call at {site:#x}, got {site_counts[site]}")
+    for site, hook in vhooks.items():
+        # One guest instruction can sit in two overlapping lifted functions.
+        # Every copy gets the gate; a missing copy is the failure.
+        if vcall_counts[site] < 1:
+            raise ValueError(f"Vcall hook {hook}: expected at least one call at {site:#x}, got {vcall_counts[site]}")
     return {"functions": len(addresses), "emitted_instructions_with_overlap": emitted,
             "eh_owners": sum(bool(f.eh_resume) for f in functions.values()),
             "cold_eh_added_instructions": sum(f.eh_added_instructions for f in functions.values()),

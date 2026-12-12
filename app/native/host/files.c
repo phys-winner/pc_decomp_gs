@@ -21,6 +21,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -583,6 +585,7 @@ typedef struct {
     int is_dir;
     char *host_path;
     int delete_on_close;
+    int wrote;            /* data written through this handle: fsync on flush/close */
     char line[512];       /* buffered guest console output */
     size_t line_len;
     unsigned keep_times;
@@ -601,10 +604,37 @@ static int file_restore_kept_times(file_t *f)
 
 static void listing_forget_parent(const char *path, int subtree);
 
+/* One line per fsync of the profile save. Off unless GRIEF_VERBOSE turned on
+ * void_verbose (BioShock's BIOSHOCK_VERBOSE switch) or VOID_FILES_LOG=1.
+ * Read on each fsync (saves are rare) so a void_env.txt or perf-flags.env
+ * loaded at nativeStart is visible even if some other file was synced earlier. */
+static int files_log_on(void)
+{
+    if (void_verbose) return 1;
+    const char *env = getenv("VOID_FILES_LOG");
+    return env && strcmp(env, "1") == 0;
+}
+
+static void files_log_fsync(const char *where, const file_t *f, int rc, int err)
+{
+    if (!files_log_on() || !f || !f->host_path || !strstr(f->host_path, "save0.dat")) return;
+    void_log("[files] fsync %s fd=%d path=%s rc=%d errno=%d",
+             where, f->fd, f->host_path, rc, rc ? err : 0);
+}
+
 static void file_destroy(void_object *o)
 {
     file_t *f = (file_t *)o->data;
-    if (f->fd >= 0 && !f->std_stream) { file_restore_kept_times(f); FD_CLOSE(f->fd); }
+    if (f->fd >= 0 && !f->std_stream) {
+        /* Saves are rewritten in place (CREATE_ALWAYS); make them durable before the process can be killed. */
+        if (f->wrote) {
+            int rc = fsync(f->fd);
+            int err = errno;
+            files_log_fsync("close", f, rc, err);
+        }
+        file_restore_kept_times(f);
+        FD_CLOSE(f->fd);
+    }
     if (f->delete_on_close && f->host_path) unlink(f->host_path);
     /* A written file's size and times changed under its cached listing. */
     if (f->host_path && (f->delete_on_close || (f->granted_access & 0x50000006u)))
@@ -812,6 +842,17 @@ static void console_write(file_t *f, const uint8_t *data, uint32_t n)
     }
 }
 
+/* OVERLAPPED.Offset is an unsigned 64-bit. Shift it in uint64_t: on
+ * armeabi-v7a off_t is 32 bits, and shifting that by 32 is undefined and
+ * drops the high dword. Reject an offset the host off_t cannot represent. */
+static int host_file_offset(uint64_t bits, off_t *out)
+{
+    uint64_t limit = sizeof(off_t) < 8 ? (uint64_t)INT32_MAX : (uint64_t)INT64_MAX;
+    if (bits > limit) return 0;
+    *out = (off_t)bits;
+    return 1;
+}
+
 WINAPI_EXPORT(K32, ReadFile, 5)
 {
     uint32_t h = ARG(0), buffer = ARG(1), size = ARG(2), read_out = ARG(3), overlapped = ARG(4);
@@ -832,8 +873,10 @@ WINAPI_EXPORT(K32, ReadFile, 5)
     uint64_t start = void_perf_now_ns();
     if (blocking) void_blocking_begin();
     if (overlapped) {
-        off_t offset = (off_t)MEM32(overlapped + 8) | ((off_t)MEM32(overlapped + 12) << 32);
-        got = FD_PREAD(fd, GPTR(buffer), size, offset);
+        uint64_t bits = (uint64_t)MEM32(overlapped + 8) | ((uint64_t)MEM32(overlapped + 12) << 32);
+        off_t offset;
+        if (!host_file_offset(bits, &offset)) { got = -1; errno = EINVAL; }
+        else got = FD_PREAD(fd, GPTR(buffer), size, offset);
     } else {
         size_t total = 0;
         got = 0;
@@ -873,14 +916,17 @@ WINAPI_EXPORT(K32, WriteFile, 5)
     }
     ssize_t put;
     if (overlapped) {
-        off_t offset = (off_t)MEM32(overlapped + 8) | ((off_t)MEM32(overlapped + 12) << 32);
-        put = pwrite(f->fd, GPTR(buffer), size, offset);
+        uint64_t bits = (uint64_t)MEM32(overlapped + 8) | ((uint64_t)MEM32(overlapped + 12) << 32);
+        off_t offset;
+        if (!host_file_offset(bits, &offset)) { put = -1; errno = EINVAL; }
+        else put = pwrite(f->fd, GPTR(buffer), size, offset);
     } else {
         put = write(f->fd, GPTR(buffer), size);
     }
     int e = errno;
     if (file_restore_kept_times(f) && put >= 0) { put = -1; e = errno; }
     if (put < 0) { void_set_last_error(void_errno_to_win32(e)); return 0; }
+    if (put > 0) f->wrote = 1;
     if (written_out) MEM32(written_out) = (uint32_t)put;
     return 1;
 }
@@ -938,7 +984,21 @@ WINAPI_EXPORT(K32, GetFileType, 1)
     return f->std_stream ? 2u : 1u;    /* FILE_TYPE_CHAR / FILE_TYPE_DISK */
 }
 
-WINAPI_EXPORT(K32, FlushFileBuffers, 1) { return file_get(ARG(0)) ? 1u : 0u; }
+WINAPI_EXPORT(K32, FlushFileBuffers, 1)
+{
+    file_t *f = file_get(ARG(0));
+    if (!f) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+    if (f->fd >= 0 && !f->std_stream && !f->is_dir && f->wrote) {
+        int rc = fsync(f->fd);
+        int err = errno;
+        files_log_fsync("flush", f, rc, err);
+        if (rc && err != EINVAL) {
+            void_set_last_error(void_errno_to_win32(err));
+            return 0;
+        }
+    }
+    return 1;
+}
 
 WINAPI_EXPORT(K32, SetEndOfFile, 1)
 {

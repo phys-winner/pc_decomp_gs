@@ -7,6 +7,17 @@ static void *objects[MAX_OBJECTS];
 static uint32_t object_hint = 1;
 static pthread_mutex_t com_lock = PTHREAD_MUTEX_INITIALIZER;
 
+const char *void_com_class_name(uint32_t guest)
+{
+    if (!guest || !void_vm_readable(guest, 8)) return NULL;
+    uint32_t index = MEM32(guest + 4);
+    void_com_object *object = index && index < MAX_OBJECTS ? objects[index] : NULL;
+    if (!object || object->guest != guest || !object->cls) return NULL;
+    return object->cls->name;
+}
+
+void void_d3d_count_create(const char *name);
+
 uint32_t void_com_vtable(void_com_class *cls)
 {
     if (cls->vtable) return cls->vtable;
@@ -38,6 +49,7 @@ uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t ex
     object->cls = cls;
     object->guest = guest;
     object->refs = 1;
+    void_d3d_count_create(cls->name);
     return guest;
 }
 

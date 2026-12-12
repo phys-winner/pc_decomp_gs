@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1
+
+- New native GSR renderer with draw batching and prebuilt shaders, replacing the former D3D9/MojoShader layer.
+- Native audio mixer and Vorbis decoder; reworked AAudio buffering and audio diagnostics.
+- Android performance hints (ADPF) support.
+- Written saves are synced to disk; fixed file offset handling on ARM32.
+- Faster Start/Exit response in the main menu: a direct request instead of replayed key presses (confirmation ~394 -> ~142 ms).
+- The launcher hides the renderer section when only one renderer is available.
+- x87 FPU environment instructions (FNSTENV/FLDENV/FNSAVE/FRSTOR and others) are supported by the 32-bit lifter.
+- Updated ARM64/ARM32 builds and rendering, audio and resource checks.
+
 ## 1.0
 
 - Initial public source version of the Android static recompilation port.

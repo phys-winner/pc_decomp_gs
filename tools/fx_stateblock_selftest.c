@@ -19,6 +19,15 @@ void *void_com_host(uint32_t guest)
     return &effect;
 }
 
+/* This fixture exercises the legacy COM branch; native snapshots have their
+ * own end-to-end GLES test. Reaching either helper here is a regression. */
+void gsr_effect_capture(gsr_effect_state *state) { assert(0); }
+void gsr_effect_restore(const gsr_effect_state *state) { assert(0); }
+int void_vm_writable(uint32_t address, uint32_t size)
+{
+    return address && (uint64_t)address + size <= sizeof test_memory;
+}
+
 uint32_t void_galloc(uint32_t size)
 {
     assert(size == 4 && allocations++ == 0);

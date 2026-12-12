@@ -28,20 +28,27 @@ uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t ex
 void *void_com_host(uint32_t guest_this);
 uint32_t void_com_addref(void_com_object *object);
 uint32_t void_com_release(void_com_object *object);
+const char *void_com_class_name(uint32_t guest);
 int void_guid_equal(uint32_t guid_va, const uint8_t guid[16]);
 void void_guid_format(uint32_t guid_va, char out[40]);
 
 #define THIS_ ARG(0)
 
-/* A COM method popping `nargs` dwords including `this`. */
+/* A COM method popping `nargs` dwords including `this`. The caller histogram
+ * reads [esp] (the guest return address, same slot ARG skips) before the body. */
 #define COM_METHOD(prefix, name, nargs) \
     static uint32_t prefix##_##name##_impl(void); \
-    static void prefix##_##name(void) { uint32_t _r = prefix##_##name##_impl(); g_eax = _r; g_esp += 4u + 4u * (nargs); } \
+    static void prefix##_##name(void) { \
+        if (__builtin_expect(void_d3d_callers != 0, 0)) \
+            void_d3d_note_com(#name, __builtin_return_address(0)); \
+        uint32_t _r = prefix##_##name##_impl(); g_eax = _r; g_esp += 4u + 4u * (nargs); } \
     static uint32_t prefix##_##name##_impl(void)
 
 /* An unimplemented slot: traps with the interface and slot name. */
 #define COM_TODO(prefix, name) \
     static void prefix##_##name(void) { \
+        if (__builtin_expect(void_d3d_callers != 0, 0)) \
+            void_d3d_note_com(#name, __builtin_return_address(0)); \
         void_log("[com] %s::%s is not implemented (caller %08X)", #prefix, #name, g_cur_func); \
         void_lift_trap(g_cur_func, "unimplemented COM method"); }
 

@@ -1,6 +1,9 @@
 /* Run on Android: exercises the production menu state, input and gesture code. */
 #include "../app/native/host/grief_menu.c"
 #include "../app/native/host/input.c"
+#define touch latency_touch_state
+#include "../app/native/host/audio_latency.c"
+#undef touch
 #include <assert.h>
 
 int void_verbose;
@@ -219,6 +222,30 @@ int main(void)
     const char *title = "data/system/Title/Title.global.nut";
     void_grief_menu_scene(title, (uint32_t)strlen(title));
     assert(void_grief_widescreen_state(&alpha) == 0 && alpha == 0);
+    /* Local requests wait for Update1, without emitting any replay keys. */
+    activate_touch(0);
+    for (int i = 0; i < 40; ++i) menu_pump();
+    assert(pending_action == 1 && pending_stage == 40);
+    int exits = exit_events;
+    assert(void_grief_menu_back() && exit_events == exits);
+    assert(void_grief_menu_script(13, 0) == 1 && !pending_action);
+    assert(void_grief_menu_script(13, 0) == 0);
+    /* Back during the fade must not open the exit dialog. */
+    assert(void_grief_menu_back() && exit_events == exits);
+    for (int i = 0; i < TITLE_LEAVE_PUMPS; ++i) menu_pump();
+    assert(void_grief_menu_back() && exit_events == exits + 1);
+    /* An unconsumed request expires. */
+    activate_touch(0);
+    for (int i = 0; i < TITLE_REQUEST_PUMPS; ++i) menu_pump();
+    assert(pending_action == 1);
+    menu_pump(); assert(!pending_action);
+    assert(void_grief_menu_script(13, 0) == 0);
+    void_grief_menu_confirm(1, 0); assert(!pending_action);
+    void_grief_menu_confirm(1, 1);
+    assert(void_grief_menu_script(13, 0) == 2 && !pending_action);
+    activate_touch(0);
+    void_grief_menu_scene(title, (uint32_t)strlen(title));
+    assert(!pending_action && !void_grief_menu_script(13, 0));
     gameplay_pending = pending_action = 0;
     show_page(MENU_GENERAL);
     float original_item[28] = {0};

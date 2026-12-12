@@ -807,9 +807,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             return super.dispatchTouchEvent(event);
         if (!controls.isEditing() && controls.getVisibility() == View.VISIBLE && controls.handlesTouch(event.getX(), event.getY()))
             return super.dispatchTouchEvent(event);
-        if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) nativeMenuTouch(MotionEvent.ACTION_CANCEL, 0, 0);
+        if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) nativeMenuTouch(MotionEvent.ACTION_CANCEL, 0, 0, event.getEventTime());
         boolean nativeHandled = lanLobby == null && !controls.isEditing() && nativeMenuTouch(event.getActionMasked(),
-            event.getX() / controls.getWidth(), event.getY() / controls.getHeight());
+            event.getX() / controls.getWidth(), event.getY() / controls.getHeight(), event.getEventTime());
         if (nativeHandled) return true;
         if (settings.controlsAutoHide() && event.getActionMasked() == MotionEvent.ACTION_DOWN)
             controls.setVisibility(View.VISIBLE);
@@ -836,7 +836,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeFpsRates(float[] values);
     private static native int nativeLoadWork();
     private static native boolean nativeLoadReady();
-    private static native boolean nativeMenuTouch(int action, float x, float y);
+    private static native boolean nativeMenuTouch(int action, float x, float y, long eventTime);
     private static native int nativeQaFlags();
     private static native void nativeQaSet(int flags);
     private static native void nativeMenuConfirm(int kind, boolean accepted);

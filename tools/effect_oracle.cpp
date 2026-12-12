@@ -48,8 +48,15 @@ static std::vector<uint8_t> read_file(const char *path)
 static size_t shader_size(const DWORD *shader)
 {
     if (!shader) return 0;
-    size_t tokens = 0;
-    for (; tokens < 65536; ++tokens) if ((shader[tokens] & 0xFFFFu) == 0xFFFFu) return (tokens + 1) * 4;
+    size_t tokens = 1;
+    while (tokens < 65536) {
+        DWORD token = shader[tokens];
+        if (token == 0x0000FFFFu) return (tokens + 1) * 4;
+        // END can occur inside PRES/CTAB comment payloads. Shader model 2+
+        // carries instruction lengths, comments carry their own DWORD count.
+        if ((token & 0xFFFFu) == 0xFFFEu) tokens += 1 + ((token >> 16) & 0x7FFFu);
+        else tokens += 1 + ((token >> 24) & 0xFu);
+    }
     throw std::runtime_error("unterminated shader bytecode");
 }
 

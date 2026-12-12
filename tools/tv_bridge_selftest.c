@@ -27,7 +27,12 @@ static const uint32_t DEVICE=0x24000,BACK=0x24100,TEXTURE=0x24200,SURFACE=0x2430
 static void observe(uint32_t a,uint32_t b,uint32_t c) {assert(used+3<=2048);trace[used++]=a;trace[used++]=b;trace[used++]=c;}
 void void_log(const char *format,...) {(void)format;}
 _Noreturn void void_fatal(const char *format,...) {fprintf(stderr,"%s\n",format);abort();}
-const char *void_data_dir(void) {return "/data/local/tmp/grief-tv-bridge-check";}
+const char *void_data_dir(void)
+{
+    /* Device runner uses /data/local/tmp. TV_BRIDGE_TEST_TMP selects a host directory. */
+    const char *tmp = getenv("TV_BRIDGE_TEST_TMP");
+    return (tmp && tmp[0]) ? tmp : "/data/local/tmp/grief-tv-bridge-check";
+}
 int void_vm_readable(uint32_t address,uint32_t size) {return address>=0x1000 && address<0x700000 && size<=0x700000-address;}
 int void_vm_writable(uint32_t address,uint32_t size) {return void_vm_readable(address,size);}
 static void return_call(uint32_t value,unsigned bytes) {g_eax=value;g_esp+=bytes+4;}

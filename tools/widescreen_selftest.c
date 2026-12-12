@@ -5,7 +5,7 @@
 #include <assert.h>
 #include <unistd.h>
 
-static char test_root[] = "/data/local/tmp/grief-widescreen-XXXXXX";
+static char test_root[512];
 const char *void_root_dir(void) { return test_root; }
 void void_log(const char *fmt, ...) { (void)fmt; }
 
@@ -111,6 +111,10 @@ int main(int argc, char **argv)
     assert(package_index_valid(index, index_size, count, offset, entries));
     package_index_decode(index, index_size);
     memcpy(data + 6, index, index_size);
+    /* Device runner uses /data/local/tmp. WIDESCREEN_TEST_TMP selects a host directory. */
+    const char *tmp = getenv("WIDESCREEN_TEST_TMP");
+    if (!tmp || !tmp[0]) tmp = "/data/local/tmp";
+    assert(snprintf(test_root, sizeof test_root, "%s/grief-widescreen-XXXXXX", tmp) < (int)sizeof test_root);
     assert(mkdtemp(test_root));
     char path[256];
     snprintf(path, sizeof path, "%s/gs_widescreen.dat", test_root);

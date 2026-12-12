@@ -55,5 +55,13 @@ def prepare(out):
     if text.count(old) != 1:
         raise ValueError("Launcher play-button integration point changed")
     text = text.replace(old, new)
+    # This port has a single renderer, so the Renderer card offers no choice. Launch
+    # still resolves the mode itself and ignores a saved one that port.json lacks.
+    old = """    private void refreshRenderer() {
+        renderer.removeAllViews();
+"""
+    if text.count(old) != 1:
+        raise ValueError("Launcher renderer section integration point changed")
+    text = text.replace(old, old + "        if (spec.modes.size() < 2) return;\n")
     activity.write_text(text, encoding="utf-8", newline="\n")
     return prepared

@@ -1,4 +1,7 @@
-/* Exercise production presenter teardown without creating a GL context. */
+/* Exercise production presenter teardown without creating a GL context.
+ * GSR_NO_LEGACY matches the Android host: the COM draw chain is not compiled,
+ * so this checks the present/EGL path the game still links. */
+#define GSR_NO_LEGACY
 #include "../app/native/host/d3d9_present.c"
 #include "../app/native/host/d3d9_gl.c"
 #include <assert.h>
@@ -8,6 +11,12 @@ static unsigned destroyed_contexts, destroyed_surfaces, released_threads;
 static __thread EGLContext test_current_context;
 static int require_current;
 d3d_device *g_d3d_device;
+int void_d3d_census;
+void d3d_census_draw(d3d_device *dev, uint32_t primitive, uint32_t vertex_count, int indexed,
+    const void *up_vertices, uint32_t up_stride)
+{
+    (void)dev; (void)primitive; (void)vertex_count; (void)indexed; (void)up_vertices; (void)up_stride;
+}
 
 void void_log(const char *format, ...) { (void)format; }
 _Noreturn void void_fatal(const char *format, ...) { (void)format; abort(); }
@@ -31,6 +40,9 @@ uint32_t void_com_release(void_com_object *object) { (void)object; abort(); }
 void d3d_shader_forget_current(void) {}
 void d3d_shader_reset(void) {}
 void d3d_ff_reset(void) {}
+void d3d_ff_invalidate_uniforms(void) {}
+/* Pixel selftest lives in gsr_selftest.c and needs a real context. */
+void gsr_selftest(void) {}
 static void check_context(void) { assert(!require_current || test_current_context != EGL_NO_CONTEXT); }
 void GL_APIENTRY glGenVertexArrays(GLsizei count, GLuint *objects)
 { check_context(); for (GLsizei i = 0; i < count; ++i) objects[i] = 100 + i; }

@@ -105,6 +105,14 @@ void void_window_client_size(uint32_t hwnd, int *w, int *h)
     *h = win ? win->h : 0;
 }
 
+uint32_t void_window_long(uint32_t hwnd, int32_t index)
+{
+    window_t *w = find_window(hwnd);
+    if (!w) return 0;
+    if (index == -16) return w->style | (w->visible ? 0x10000000u : 0);
+    return 0;
+}
+
 /* The guest string at va as UTF-8: a class atom (MAKEINTATOM) yields NULL. */
 static char *class_name(uint32_t va, int wide, uint32_t *atom)
 {

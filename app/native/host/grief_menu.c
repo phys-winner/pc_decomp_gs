@@ -2,6 +2,7 @@
 #include "grief_menu.h"
 #include "grief_widescreen.h"
 #include "input.h"
+#include "audio_latency.h"
 #include "d3d9_internal.h"
 #include <math.h>
 
@@ -22,7 +23,7 @@
 
 static pthread_mutex_t menu_lock = PTHREAD_MUTEX_INITIALIZER;
 static int scene, wide_scene, known_scene, loading_visible, page, cursor, player, capturing;
-static int dirty = 1, pending_action, pending_stage;
+static int dirty = 1, pending_action, pending_stage, title_leaving;
 /* Selector.nut ignores navigation for six updates after moving. */
 #define MENU_KEY_FRAMES 8
 static uint32_t menu_keys[32];
@@ -49,6 +50,10 @@ void void_android_config_event(int event, float value);
 static void inject(uint32_t vk, int down);
 static void tap_key(uint32_t vk);
 /* Selection request flags shared with stage_select.nut. */
+/* A title request the script never accepts must not keep blocking touches. */
+#define TITLE_REQUEST_PUMPS 180
+/* Back is ignored while the title fades out after it accepted a request. */
+#define TITLE_LEAVE_PUMPS 90
 #define SELECT_CONFIRM 256
 #define SELECT_VARIANT 512
 #define SELECT_CANCEL 1024
@@ -107,6 +112,20 @@ int void_grief_menu_script(int command, int value)
     if (command == 6) return void_grief_lan_active();
     if (command == 7) { void_grief_widescreen_scene(value >> 10, value & 1023); return 0; }
     if (command == 8) return void_grief_widescreen_state(NULL);
+    if (command == 13) {
+        /* Called only by title.Update1 when its intro/curtain has finished.
+         * Return semantic Start/Exit; the script knows its actual row count. */
+        pthread_mutex_lock(&menu_lock);
+        int result = 0;
+        if (scene && !page && pending_action && !void_grief_lan_active()) {
+            result = pending_action == 1 ? 1 : 2;
+            pending_action = pending_stage = 0;
+            title_leaving = TITLE_LEAVE_PUMPS;
+            menu_lat_guest(1);
+        }
+        pthread_mutex_unlock(&menu_lock);
+        return result;
+    }
     if (command == 10) {
         pthread_mutex_lock(&menu_lock);
         loading_visible = value != 0;
@@ -243,6 +262,7 @@ void void_grief_menu_scene(const char *source, uint32_t size)
     stage_rect_mask = 0;
     known_scene = 1;
     menu_key_count = menu_key_wait = 0;
+    pending_action = pending_stage = title_leaving = 0;
     page = 0;
     capturing = 0;
     touch_row = -1;
@@ -460,10 +480,11 @@ int void_grief_menu_key(uint32_t vk, int down)
                 pthread_mutex_unlock(&menu_lock);
                 return 1;
             }
-            if (cursor == 1) void_android_config_event(CFG_LAN, 1);
+            if (pending_action) ; /* Start or Exit is already on its way. */
+            else if (cursor == 1) void_android_config_event(CFG_LAN, 1);
             else if (cursor == 2) show_page(MENU_GENERAL);
             else if (cursor == 3) void_android_config_event(CFG_CONFIRM_EXIT, 0);
-            else if (!pending_action) { pending_action = 1; pending_stage = 0; dirty = 1; }
+            else { pending_action = 1; pending_stage = 0; dirty = 1; }
         } else consume = 0;
     } else if (page == MENU_GENERAL) general_key(vk);
     else binding_key(vk);
@@ -531,6 +552,7 @@ static void lan_selection_pump(void)
 
 static void menu_pump(void)
 {
+    menu_lat_drain();
     int camera_changed = 0;
     pthread_mutex_lock(&menu_lock);
     update_hold();
@@ -555,19 +577,29 @@ static void menu_pump(void)
         camera_changed = 1;
         void_android_config_event(CFG_GAMEPLAY_VISIBILITY, 1);
     }
+    if (title_leaving > 0) --title_leaving;
     if (!pending_action) goto done;
+    /* Local title.Update1 consumes this request once it can accept input.
+     * LAN must continue to send ordinary keys through GSOnline. */
+    if (!void_grief_lan_active()) {
+        if (++pending_stage > TITLE_REQUEST_PUMPS) pending_action = pending_stage = 0;
+        goto done;
+    }
     int row = pending_action - 1;
     int count = original_count();
     int wanted = row ? count - 1 : 0;
     int phase = pending_stage / MENU_KEY_FRAMES;
     if (pending_stage % MENU_KEY_FRAMES == 0) {
         if (phase < count) {
+            menu_lat_guest(0);
             inject(0x26, 1);
             inject(0x26, 0);
         } else if (phase < count + wanted) {
+            menu_lat_guest(0);
             inject(0x28, 1);
             inject(0x28, 0);
         } else if (phase == count + wanted) {
+            menu_lat_guest(1);
             inject('Z', 1);
             inject('Z', 0);
             pending_action = 0;
@@ -580,6 +612,7 @@ done:;
     pthread_mutex_unlock(&menu_lock);
     if (camera_changed) void_grief_camera_scene();
     if (sound) {
+        menu_lat_guest(0);
         void_regs saved;
         void_regs_save(&saved);
         uint32_t id = (uint32_t)(sound - 1);
@@ -762,6 +795,7 @@ int void_grief_menu_touch(int action, float x, float y)
             if (menu_x >= 480 && menu_x <= 800 && gy >= 231 && gy < 383) {
                 int row = (int)((gy - 231) / 38);
                 if (row >= 0 && row < native_count()) {
+                    menu_lat_accept();
                     touch_row = row;
                     if (cursor != row) pending_sound = 1;
                     cursor = row;
@@ -869,10 +903,12 @@ int void_grief_menu_back(void)
     } else if (page) {
         show_page(MENU_GENERAL);
     } else if (scene) {
+        if (pending_action || title_leaving) goto back_done;
         if (!void_grief_lan_active() || void_grief_lan_host()) void_android_config_event(CFG_CONFIRM_EXIT, 0);
     } else {
         handled = 0;
     }
+back_done:
     pthread_mutex_unlock(&menu_lock);
     return handled;
 }
@@ -882,7 +918,7 @@ void void_grief_menu_confirm(int kind, int accepted)
     pthread_mutex_lock(&menu_lock);
     if (accepted && kind == 0) {
         void_grief_config_command(9, 0);
-    } else if (accepted && kind == 1 && (!void_grief_lan_active() || void_grief_lan_host())) {
+    } else if (accepted && kind == 1 && scene && !pending_action && (!void_grief_lan_active() || void_grief_lan_host())) {
         cursor = 3;
         pending_action = 4;
         pending_stage = 0;
@@ -898,7 +934,9 @@ static void grief_play_se(void)
     uint32_t id = ARG(0) & 0xFFu;
     if (id == 90) { show_page(MENU_GENERAL); return; }
     if (id == 91) { void_android_config_event(CFG_LAN, 1); return; }
+    menu_lat_se((int)id);
     play_se_original();
+    menu_lat_se_end();
 }
 
 void void_grief_menu_play_se_init(void)

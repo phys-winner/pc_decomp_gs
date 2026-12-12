@@ -14,10 +14,18 @@ WINAPI_EXPORT("winmm.dll", timeGetDevCaps, 2)
 WINAPI_EXPORT("imm32.dll", ImmAssociateContext, 2) { return 0; }
 WINAPI_EXPORT("gdi32.dll", CreateFontW, 14) { return 0; }
 uint32_t d3dx_font_create(uint32_t device, uint32_t height, uint32_t out);
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateFontW, 11)
+{
+    void_log("[gsr] FATAL legacy entry D3DXCreateFontW");
+    return 0x80004001u;
+}
+#else
 WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateFontW, 11)
 {
     return d3dx_font_create(ARG(0), ARG(1), ARG(10));
 }
+#endif
 
 typedef struct { void_com_object com; uint32_t device; } lan_sprite_t;
 #define LAN_SPRITE ((lan_sprite_t *)void_com_host(THIS_))
@@ -53,6 +61,13 @@ static const void_fn lan_sprite_methods[] = {
 };
 static void_com_class lan_sprite_class = { "ID3DXSprite", 14, lan_sprite_methods, 0 };
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateSprite, 2)
+{
+    void_log("[gsr] FATAL legacy entry D3DXCreateSprite");
+    return 0x80004001u;
+}
+#else
 WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateSprite, 2)
 {
     if (!ARG(1)) return 0x8876086Cu;
@@ -62,3 +77,4 @@ WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateSprite, 2)
     MEM32(ARG(1)) = void_com_wrap(&sprite->com, &lan_sprite_class, 0);
     return 0;
 }
+#endif

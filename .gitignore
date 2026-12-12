@@ -5,6 +5,7 @@ build/
 work/
 pub/
 STATE.md
+HANDOFF.md
 PORT_FEATURES.md
 /port.json
 /reference/
@@ -32,3 +33,5 @@ local.properties
 .vscode/
 *.log
 *.tmp
+
+WORKER_BRIEF.md

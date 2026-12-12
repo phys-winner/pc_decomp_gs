@@ -1,5 +1,6 @@
 """Build, align, sign and inspect the ARM32/ARM64 APK without Gradle."""
 import argparse
+import re
 import hashlib
 import json
 import os
@@ -52,6 +53,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-native", action="store_true")
     parser.add_argument("--arm64-only", action="store_true")
+    parser.add_argument("--profileable", action="store_true",
+                        help="mark the app profileable by the shell (simpleperf); not for release")
     args = parser.parse_args()
     out = ROOT / "build/apk"
     out.mkdir(parents=True, exist_ok=True)
@@ -83,6 +86,14 @@ def main():
     run(["python", "-X", "utf8", str(LAUNCHER / "tools/icons.py"), "check", "app/res"])
     run(["python", "-X", "utf8", "tools/embed_assets.py"])
     launcher = prepare_launcher(out / "launcher")
+    if args.profileable:
+        manifest_path = Path(launcher["manifest"])
+        text = manifest_path.read_text(encoding="utf-8")
+        tag = "\n        <profileable android:shell=\"true\" />"
+        text, count = re.subn(r"(<application\b[^>]*>)", lambda m: m.group(1) + tag, text, count=1)
+        if count != 1:
+            raise ValueError("No <application> element in the prepared manifest")
+        manifest_path.write_text(text, encoding="utf-8", newline="\n")
     compiled = out / "resources.zip"
     run([aapt2, "compile", "--dir", "app/res", "-o", compiled])
     generated = out / "generated"

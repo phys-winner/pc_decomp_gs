@@ -278,12 +278,15 @@ static int victory_id = -1;
 
 void void_grief_victory_release(void)
 {
+#ifndef GSR_NO_LEGACY
     if (victory_art) d3d_texture_free(victory_art);
+#endif
     victory_art = NULL;
     victory_device = NULL;
     victory_id = -1;
 }
 
+#ifndef GSR_NO_LEGACY
 /* The bank panorama of a victory; its central 800x600 crop is the background sprite itself. */
 static d3d_texture *victory_texture(d3d_device *dev, int id)
 {
@@ -357,6 +360,7 @@ d3d_texture *void_grief_victory_quad(d3d_device *dev, const void *vertices, uint
     }
     return art ? art : texture;
 }
+#endif
 
 void void_grief_compile_buffer(void)
 {

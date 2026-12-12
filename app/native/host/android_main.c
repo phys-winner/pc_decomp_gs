@@ -1,3 +1,5 @@
+#define PORT_ADPF_IMPLEMENTATION
+#include "port_adpf.h"
 #ifdef VOID_ANDROID_APP
 #define _GNU_SOURCE
 #include "host.h"
@@ -5,6 +7,8 @@
 #include "grief_menu.h"
 #include "android_assets.h"
 #include "aaudio_compat.h"
+#include "audio_latency.h"
+#include "grief_audio.h"
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -22,6 +26,48 @@ static pthread_cond_t window_cond = PTHREAD_COND_INITIALIZER;
 static int display_width, display_height;
 static pthread_t game_thread;
 static int game_started;
+
+/* Diagnostics: VOID_*=value lines in <data>/void_env.txt become environment
+ * variables before the game starts (the launcher passes only PORT_* names). */
+static void load_env_file(const char *dir)
+{
+    char path[1200], line[512];
+    snprintf(path, sizeof path, "%s/void_env.txt", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *eq = strchr(line, '=');
+        if (!eq || strncmp(line, "VOID_", 5)) continue;
+        *eq = 0;
+        setenv(line, eq + 1, 1);
+        void_log("[env] %s=%s", line, eq + 1);
+    }
+    fclose(f);
+}
+
+/* BioShock's file debug log: <data>/perf-flags.env, whitelist, default absent.
+ * GRIEF_VERBOSE=1 is BIOSHOCK_VERBOSE (void_verbose / VLOG). VOID_FILES_LOG=1
+ * stays the narrow fsync switch and still works from void_env.txt. */
+static void load_perf_flags(const char *dir)
+{
+    static const char *const allowed[] = { "GRIEF_VERBOSE", "VOID_FILES_LOG" };
+    char path[1200], line[512];
+    snprintf(path, sizeof path, "%s/perf-flags.env", dir);
+    FILE *flags = fopen(path, "r");
+    if (!flags) return;
+    while (fgets(line, sizeof line, flags)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *equals = strchr(line, '=');
+        if (!equals || line[0] == '#' || line[0] == 0) continue;
+        *equals = 0;
+        for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; ++i) {
+            if (strcmp(line, allowed[i])) continue;
+            if (!setenv(line, equals + 1, 1)) void_log("[perf-flags] %s=%s", line, equals + 1);
+        }
+    }
+    fclose(flags);
+}
 static char game_dir[512], data_dir[512], images_dir[512];
 static JavaVM *jvm;
 static jclass activity_class;
@@ -138,6 +184,8 @@ JNIEXPORT void JNICALL Java_org_griefsyndrome_port_GameActivity_nativeStart(
     snprintf(game_dir, sizeof game_dir, "%s", g);
     snprintf(data_dir, sizeof data_dir, "%s", d);
     snprintf(images_dir, sizeof images_dir, "%s", i);
+    load_env_file(data_dir);
+    load_perf_flags(data_dir);
     void_module_select_image("griefsyndrome.exe");
     void_ansi_set_codepage(e && !strcmp(e, "ru") ? 1251u : 932u);
     void_grief_set_skip_logo(skip_logo != JNI_FALSE);
@@ -165,8 +213,13 @@ JNIEXPORT void JNICALL Java_org_griefsyndrome_port_GameActivity_nativeStart(
     (*env)->DeleteLocalRef(env, cls);
     void_android_assets_init(env, assets);
     if (assets) (*env)->DeleteLocalRef(env, assets);
-    (void)verbose;
-    void_verbose = 0;
+    /* Intent extra "verbose" (default false) or GRIEF_VERBOSE=1. Same gate as
+     * BioShock's BIOSHOCK_VERBOSE: VLOG file/host traces, and the save fsync log. */
+    void_verbose = verbose != JNI_FALSE;
+    {
+        const char *flag = getenv("GRIEF_VERBOSE");
+        if (flag && flag[0] == '1') void_verbose = 1;
+    }
     pthread_mutex_lock(&window_lock);
     if (!display_width && screen_w > 0 && screen_h > 0 && screen_w >= screen_h)
         remember_display_size_locked(screen_w, screen_h);
@@ -189,6 +242,7 @@ strings_failed:
 JNIEXPORT void JNICALL Java_org_griefsyndrome_port_GameActivity_nativeSurface(
     JNIEnv *env, jobject self, jobject surface)
 {
+    port_adpf_block(2, surface == NULL);
     (void)self;
     pthread_mutex_lock(&window_lock);
     ANativeWindow *old = window;
@@ -209,8 +263,10 @@ JNIEXPORT void JNICALL Java_org_griefsyndrome_port_GameActivity_nativeSurface(
 JNIEXPORT void JNICALL Java_org_griefsyndrome_port_GameActivity_nativePause(
     JNIEnv *env, jobject self, jboolean paused)
 {
+    port_adpf_block(1, paused);
     (void)env;
     (void)self;
+    if (paused) void_d3d_callers_flush();
     void_clock_set_paused(paused != JNI_FALSE);
     uint64_t state = void_audio_pause_state(), next;
     do {
@@ -307,6 +363,25 @@ static void audio_close_stream(void)
     stream = NULL;
 }
 
+static void audio_lat_note_write(void *pcm_stream, int64_t before, uint32_t written)
+{
+    (void)grief_audio_lat_ops();
+    if (!grief_audio_lat.commit) {
+        if (grief_audio_lat.abort) grief_audio_lat.abort();
+        return;
+    }
+    if (!written) {
+        if (grief_audio_lat.abort) grief_audio_lat.abort();
+        return;
+    }
+    int64_t pos = 0, tns = 0;
+    int ok = aaudio_compat_timestamp(pcm_stream, &pos, &tns);
+    int32_t desc[8];
+    int32_t rate = 48000;
+    if (aaudio_compat_describe(pcm_stream, desc) && desc[2] > 0) rate = desc[2];
+    grief_audio_lat.commit(before, written, ok, pos, tns, rate, aaudio_compat_xrun_count(pcm_stream));
+}
+
 uint32_t void_audio_output(const int16_t *frames, uint32_t count)
 {
     pthread_mutex_lock(&audio_lock);
@@ -314,16 +389,32 @@ uint32_t void_audio_output(const int16_t *frames, uint32_t count)
     if (stream && pause != stream_pause_state) audio_close_stream();
     if (pause & 1u) {
         pthread_mutex_unlock(&audio_lock);
+        if (grief_audio_lat.abort) grief_audio_lat.abort();
         return 0;
     }
     if (!stream) {
         stream = aaudio_compat_open(jvm);
         if (!stream) {
             pthread_mutex_unlock(&audio_lock);
+            if (grief_audio_lat.abort) grief_audio_lat.abort();
             return 0;
         }
         stream_pause_state = pause;
+        int32_t desc[8];
+        if (aaudio_compat_describe(stream, desc)) {
+            if (grief_audio_lat.info)
+                grief_audio_lat.info(desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7]);
+            /* One burst per wake, and never more than half the device buffer.
+             * The default 240-frame chunk is kept when the burst is larger. */
+            int q = 240;
+            int burst = desc[5];
+            int buf = desc[6] > 0 ? desc[6] : desc[7];
+            if (burst > 0 && burst < q) q = burst;
+            if (buf > 1 && q > buf / 2) q = buf / 2;
+            grief_audio_set_output_quantum(q);
+        }
     }
+    int64_t before = aaudio_compat_frames_written(stream);
     uint32_t written = 0;
     while (written < count) {
         int32_t result = aaudio_compat_write(stream, frames + written * 2, (int32_t)(count - written));
@@ -335,8 +426,10 @@ uint32_t void_audio_output(const int16_t *frames, uint32_t count)
         written += (uint32_t)result;
         if (!result) usleep(1000);
     }
-    uint32_t wanted = aaudio_compat_available(stream);
+    menu_lat_write_done();
+    uint32_t wanted = stream ? aaudio_compat_available(stream) : 0;
     pthread_mutex_unlock(&audio_lock);
+    audio_lat_note_write(stream, before, written);
     return wanted;
 }
 
@@ -378,9 +471,10 @@ void void_android_config_event(int event, float value)
 }
 
 JNIEXPORT jboolean JNICALL Java_org_griefsyndrome_port_GameActivity_nativeMenuTouch(
-    JNIEnv *env, jclass cls, jint action, jfloat x, jfloat y)
+    JNIEnv *env, jclass cls, jint action, jfloat x, jfloat y, jlong event_ms)
 {
     (void)env; (void)cls;
+    menu_lat_touch(action, event_ms);
     int void_grief_menu_touch(int action, float x, float y);
     return void_grief_menu_touch(action, x, y) ? JNI_TRUE : JNI_FALSE;
 }

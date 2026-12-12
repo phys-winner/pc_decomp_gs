@@ -1,5 +1,7 @@
 #include "d3d9_internal.h"
 #include "effect_data.h"
+#include "gsr.h"
+#include "gsr_glue.h"
 #include <strings.h>
 
 extern uint32_t d3d_constant_generation;
@@ -24,6 +26,8 @@ typedef struct {
     uint32_t device, pool;
     int technique, in_begin, in_pass;
     uint32_t state_block;
+    int native_save;
+    gsr_effect_state native_state;
     fx_parameter *parameters;
     uint32_t (*shader_objects)[2];
     uint32_t (*shader_bytecode)[2];
@@ -38,6 +42,9 @@ static const uint8_t IID_EFFECT[16] = {0xB3,0xB4,0xCE,0xF6,0x4C,0x4E,0xDD,0x40,0
 static const uint8_t IID_BASE[16] = {0xAC,0x18,0x7C,0x01,0x3F,0x10,0x17,0x44,0x8C,0x51,0x6B,0xF6,0xEF,0x1E,0x56,0xBE};
 static const uint8_t IID_POOL[16] = {0x04,0xAB,0x37,0x95,0x50,0x32,0x2E,0x41,0x82,0x13,0xFC,0xD2,0xF8,0x67,0x79,0x33};
 
+static void (*d3d_census_note)(void *, void *, const char *, const char *);
+void d3d_census_set_note(void (*fn)(void *, void *, const char *, const char *)) { d3d_census_note = fn; }
+
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t host_guest(const void *p)
@@ -51,7 +58,8 @@ static uint32_t host_guest(const void *p)
     if (count < 512) { cache[count].key = p; cache[count].value = value; ++count; }
     return value;
 }
-#define FX ((fx_effect *)void_com_host(THIS_))
+static fx_effect *gsr_fx_override;
+#define FX ((fx_effect *)(gsr_fx_override ? (void *)gsr_fx_override : void_com_host(THIS_)))
 
 static void fx_trace(fx_effect *e, const char *name, uint32_t handle)
 {
@@ -74,11 +82,29 @@ static uint32_t fx_call(fx_effect *e, int method, uint32_t nargs, const uint32_t
     return void_call_guest(MEM32(MEM32(e->device) + 4u * (uint32_t)method), nargs + 1, all, 1);
 }
 
+/* Magic handles are not names. A guest LPCSTR is used by SetVector / GetTechniqueByName. */
+static int fx_guest_cstr(uint32_t guest, const char **out)
+{
+    uint32_t kind = guest & 0xFFFF0000u;
+    if (!guest || kind == FX_PARAM_MAGIC || kind == FX_ELEMENT_MAGIC || kind == FX_TECHNIQUE_MAGIC ||
+        kind == FX_PASS_MAGIC || !void_vm_readable(guest, 1))
+        return 0;
+    const unsigned char *s = (const unsigned char *)GPTR(guest);
+    if (s[0] < 0x20 || s[0] > 0x7e) return 0;
+    *out = (const char *)s;
+    return 1;
+}
+
 static int fx_parameter_index(fx_effect *e, uint32_t handle)
 {
     uint32_t kind = handle & 0xFFFF0000u;
     int index = (kind == FX_PARAM_MAGIC || kind == FX_ELEMENT_MAGIC) ? (int)(handle & 0xFFFFu) - 1 : -1;
-    return index >= 0 && (uint32_t)index < e->def->param_count ? index : -1;
+    if (index >= 0 && (uint32_t)index < e->def->param_count) return index;
+    const char *name;
+    if (!fx_guest_cstr(handle, &name)) return -1;
+    for (uint32_t i = 0; i < e->def->param_count; ++i)
+        if (!strcmp(fx_params[e->def->first_param + i].name, name)) return (int)i;
+    return -1;
 }
 
 static uint32_t fx_element_offset(fx_effect *e, uint32_t handle)
@@ -93,12 +119,17 @@ static uint32_t fx_element_offset(fx_effect *e, uint32_t handle)
 static int fx_technique_index(fx_effect *e, uint32_t handle)
 {
     int index = (handle & 0xFFFF0000u) == FX_TECHNIQUE_MAGIC ? (int)(handle & 0xFFFFu) - 1 : -1;
-    return index >= 0 && (uint32_t)index < e->def->technique_count ? index : -1;
+    if (index >= 0 && (uint32_t)index < e->def->technique_count) return index;
+    const char *name;
+    if (!fx_guest_cstr(handle, &name)) return -1;
+    for (uint32_t i = 0; i < e->def->technique_count; ++i)
+        if (!strcmp(fx_techniques[e->def->first_technique + i].name, name)) return (int)i;
+    return -1;
 }
 
 static int fx_pass_indices(fx_effect *e, uint32_t handle, int *pass)
 {
-    if ((handle & 0xFFFF0000u) != FX_PASS_MAGIC) return -1;
+    if ((handle & 0xFF000000u) != FX_PASS_MAGIC) return -1;
     int technique = (int)((handle >> 16) & 0xFFu);
     *pass = (int)(handle & 0xFFFFu) - 1;
     return technique >= 0 && (uint32_t)technique < e->def->technique_count && *pass >= 0 &&
@@ -166,7 +197,10 @@ static void fx_add_mappings(fx_effect *e, int pixel, const fx_blob *blob)
 static void fx_release_textures(fx_effect *e)
 {
     for (uint32_t i = 0; i < e->def->param_count; ++i) {
-        if (e->parameters[i].texture) void_com_release((void_com_object *)void_com_host(e->parameters[i].texture));
+        if (e->parameters[i].texture) {
+            if (gsr_fx_override) gsr_guest_release(e->parameters[i].texture);
+            else void_com_release((void_com_object *)void_com_host(e->parameters[i].texture));
+        }
         e->parameters[i].texture = 0;
     }
 }
@@ -203,6 +237,7 @@ COM_METHOD(fx, Release, 1) { return void_com_release(&FX->com); }
 
 COM_METHOD(fx, GetDesc, 2)
 {
+    if (!ARG(1) || !void_vm_writable(ARG(1), 16)) return D3DERR_INVALIDCALL;
     memset(GPTR(ARG(1)), 0, 16);
     MEM32(ARG(1) + 4) = FX->def->param_count;
     MEM32(ARG(1) + 8) = FX->def->technique_count;
@@ -214,7 +249,7 @@ COM_METHOD(fx, GetParameterDesc, 3)
 {
     int index = fx_parameter_index(FX, ARG(1));
     fx_trace(FX, "param", ARG(1));
-    if (index < 0 || !ARG(2)) return D3DERR_INVALIDCALL;
+    if (index < 0 || !ARG(2) || !void_vm_writable(ARG(2), 44)) return D3DERR_INVALIDCALL;
     const fx_param_desc *d = &fx_params[FX->def->first_param + index];
     memset(GPTR(ARG(2)), 0, 44);
     uint32_t out = ARG(2);
@@ -238,7 +273,7 @@ COM_METHOD(fx, GetParameterDesc, 3)
 COM_METHOD(fx, GetTechniqueDesc, 3)
 {
     int index = fx_technique_index(FX, ARG(1));
-    if (index < 0 || !ARG(2)) return D3DERR_INVALIDCALL;
+    if (index < 0 || !ARG(2) || !void_vm_writable(ARG(2), 12)) return D3DERR_INVALIDCALL;
     const fx_technique *technique = &fx_techniques[FX->def->first_technique + index];
     MEM32(ARG(2)) = host_guest(technique->name);
     MEM32(ARG(2) + 4) = technique->pass_count;
@@ -249,7 +284,7 @@ COM_METHOD(fx, GetTechniqueDesc, 3)
 COM_METHOD(fx, GetPassDesc, 3)
 {
     int pass, technique = fx_pass_indices(FX, ARG(1), &pass);
-    if (technique < 0 || !ARG(2)) return D3DERR_INVALIDCALL;
+    if (technique < 0 || !ARG(2) || !void_vm_writable(ARG(2), 16)) return D3DERR_INVALIDCALL;
     const fx_technique *t = &fx_techniques[FX->def->first_technique + technique];
     int slot = (int)t->first_pass + pass;
     MEM32(ARG(2)) = host_guest(t->passes[pass].name);
@@ -300,7 +335,8 @@ COM_METHOD(fx, GetTechnique, 2) { return ARG(1) < FX->def->technique_count ? FX_
 
 COM_METHOD(fx, GetTechniqueByName, 2)
 {
-    const char *name = (const char *)GPTR(ARG(1));
+    const char *name;
+    if (!fx_guest_cstr(ARG(1), &name)) return 0;
     for (uint32_t i = 0; i < FX->def->technique_count; ++i)
         if (!strcmp(fx_techniques[FX->def->first_technique + i].name, name)) return FX_TECHNIQUE_MAGIC + i + 1;
     return 0;
@@ -351,6 +387,7 @@ COM_METHOD(fx, GetValue, 4)
     if (index < 0 || !ARG(2)) return D3DERR_INVALIDCALL;
     uint32_t offset = fx_element_offset(FX, ARG(1));
     if (offset + ARG(3) > fx_param_bytes(FX->parameters[index].desc)) return D3DERR_INVALIDCALL;
+    if (!void_vm_writable(ARG(2), ARG(3))) return D3DERR_INVALIDCALL;
     memcpy(GPTR(ARG(2)), FX->parameters[index].value + offset, ARG(3));
     return D3D_OK;
 }
@@ -362,6 +399,7 @@ COM_METHOD(fx, GetBool, 3)
     if (index < 0 || !ARG(2)) return D3DERR_INVALIDCALL;
     uint32_t offset = fx_element_offset(FX, ARG(1));
     if (offset + 4 > fx_param_bytes(FX->parameters[index].desc)) return D3DERR_INVALIDCALL;
+    if (!void_vm_writable(ARG(2), 4)) return D3DERR_INVALIDCALL;
     MEM32(ARG(2)) = *(const uint32_t *)(FX->parameters[index].value + offset);
     return D3D_OK;
 }
@@ -408,26 +446,26 @@ COM_METHOD(fx, SetTexture, 3)
     if (index < 0) return D3DERR_INVALIDCALL;
     const fx_param_desc *desc = e->parameters[index].desc;
     if (desc->type != 5 && desc->type != 10) return D3DERR_INVALIDCALL;
-    if (ARG(2)) {
+    if (ARG(2) && !gsr_fx_override) {
         d3d_texture *t = (d3d_texture *)void_com_host(ARG(2));
         VLOG("[fx] SetTexture %u %s = %08X %ux%u format %u", e->def->size, desc->name, ARG(2),
             t->width, t->height, t->format);
     }
     for (uint32_t i = 0; i < e->def->param_count; ++i) {
         const fx_param_desc *d = e->parameters[i].desc;
-        int related = (int)i == index || (d->type == 10 && !strcmp(d->semantic, desc->name)) ||
-            (desc->type == 10 && d->type == 5 && !strcmp(d->name, desc->semantic));
+        int related = (int)i == index || (d->type == 10 && d->semantic && !strcmp(d->semantic, desc->name)) ||
+            (desc->type == 10 && d->type == 5 && desc->semantic && !strcmp(d->name, desc->semantic));
         if (related && e->parameters[i].texture) {
-            void_com_release((void_com_object *)void_com_host(e->parameters[i].texture));
+            if (gsr_fx_override) gsr_guest_release(e->parameters[i].texture); else void_com_release((void_com_object *)void_com_host(e->parameters[i].texture));
             e->parameters[i].texture = 0;
         }
     }
     if (ARG(2)) for (uint32_t i = 0; i < e->def->param_count; ++i) {
         const fx_param_desc *d = e->parameters[i].desc;
-        int related = (int)i == index || (d->type == 10 && !strcmp(d->semantic, desc->name)) ||
-            (desc->type == 10 && d->type == 5 && !strcmp(d->name, desc->semantic));
+        int related = (int)i == index || (d->type == 10 && d->semantic && !strcmp(d->semantic, desc->name)) ||
+            (desc->type == 10 && d->type == 5 && desc->semantic && !strcmp(d->name, desc->semantic));
         if (related) {
-            void_com_addref((void_com_object *)void_com_host(ARG(2)));
+            if (gsr_fx_override) gsr_shader_addref(ARG(2)); else void_com_addref((void_com_object *)void_com_host(ARG(2)));
             e->parameters[i].texture = ARG(2);
         }
     }
@@ -436,12 +474,13 @@ COM_METHOD(fx, SetTexture, 3)
 
 COM_METHOD(fx, GetTexture, 3)
 {
+    if (!ARG(2) || !void_vm_writable(ARG(2), 4)) return D3DERR_INVALIDCALL;
     int index = fx_parameter_index(FX, ARG(1));
     fx_trace(FX, "param", ARG(1));
     if (index < 0) return D3DERR_INVALIDCALL;
     uint32_t texture = FX->parameters[index].texture;
     VLOG("[fx] GetTexture %u %s = %08X", FX->def->size, FX->parameters[index].desc->name, texture);
-    if (texture) void_com_addref((void_com_object *)void_com_host(texture));
+    if (texture) { if (gsr_fx_override) gsr_shader_addref(texture); else void_com_addref((void_com_object *)void_com_host(texture)); }
     MEM32(ARG(2)) = texture;
     return D3D_OK;
 }
@@ -449,6 +488,7 @@ COM_METHOD(fx, GetTexture, 3)
 COM_METHOD(fx, GetPixelShader, 3)
 {
     fx_effect *e = FX;
+    if (!ARG(2) || !void_vm_writable(ARG(2), 4)) return D3DERR_INVALIDCALL;
     int index = fx_parameter_index(e, ARG(1));
     const char *name = NULL;
     if (index < 0 && ARG(1) && void_vm_readable(ARG(1), 1)) {
@@ -461,16 +501,21 @@ COM_METHOD(fx, GetPixelShader, 3)
         if (logged++ < 64) void_log("[fx] GetPixelShader effect %u name %s index %d handle %08X", e->def->size,
             name ? name : "(handle)", index, ARG(1));
     }
-    if (e->def->size != 26640 || index < 8 || index > 15) return D3DERR_INVALIDCALL;
+    if (e->def->size != 26640 || index < 8 || index > 15) {
+        MEM32(ARG(2)) = 0;
+        return D3DERR_INVALIDCALL;
+    }
     int technique = index < 12, pass = index & 3;
-    uint32_t shader = e->shader_objects[technique * 6 + pass][1];
-    if (shader) void_com_addref((void_com_object *)void_com_host(shader));
+    uint32_t shader = gsr_fx_override ? gsr_shader_handle(5u + (uint32_t)(index - 8)) :
+        e->shader_objects[technique * 6 + pass][1];
+    if (shader) { if (gsr_fx_override) gsr_shader_addref(shader); else void_com_addref((void_com_object *)void_com_host(shader)); }
     MEM32(ARG(2)) = shader;
     return D3D_OK;
 }
 COM_METHOD(fx, GetVertexShader, 3)
 {
     fx_effect *e = FX;
+    if (!ARG(2) || !void_vm_writable(ARG(2), 4)) return D3DERR_INVALIDCALL;
     int pass, technique = fx_pass_indices(e, ARG(1), &pass);
     if (technique < 0) return D3DERR_INVALIDCALL;
     int slot = (int)fx_techniques[e->def->first_technique + technique].first_pass + pass;
@@ -480,12 +525,12 @@ COM_METHOD(fx, GetVertexShader, 3)
         if (logged++ < 64) void_log("[fx] GetVertexShader effect %u handle %08X slot %d shader %08X",
             e->def->size, ARG(1), slot, shader);
     }
-    if (shader) void_com_addref((void_com_object *)void_com_host(shader));
+    if (shader) { if (gsr_fx_override) gsr_shader_addref(shader); else void_com_addref((void_com_object *)void_com_host(shader)); }
     MEM32(ARG(2)) = shader;
     return D3D_OK;
 }
 COM_METHOD(fx, SetArrayRange, 4) { return D3D_OK; }
-COM_METHOD(fx, GetPool, 2) { MEM32(ARG(1)) = FX->pool; return D3D_OK; }
+COM_METHOD(fx, GetPool, 2) { if (!ARG(1) || !void_vm_writable(ARG(1), 4)) return D3DERR_INVALIDCALL; MEM32(ARG(1)) = FX->pool; return D3D_OK; }
 
 COM_METHOD(fx, SetTechnique, 2)
 {
@@ -501,6 +546,7 @@ COM_METHOD(fx, FindNextValidTechnique, 3)
     fx_effect *e = FX;
     int current = fx_technique_index(e, ARG(1));
     int next = current < 0 ? 0 : current + 1;
+    if (ARG(2) && !void_vm_writable(ARG(2), 4)) return D3DERR_INVALIDCALL;
     if (ARG(2)) MEM32(ARG(2)) = (uint32_t)next < e->def->technique_count ? FX_TECHNIQUE_MAGIC + (uint32_t)next + 1 : 0;
     return (uint32_t)next < e->def->technique_count ? D3D_OK : 1;
 }
@@ -508,6 +554,22 @@ COM_METHOD(fx, IsParameterUsed, 3) { return fx_parameter_index(FX, ARG(1)) >= 0;
 
 static void fx_apply_constants(fx_effect *e)
 {
+    if (gsr_fx_override) {
+        gsr_filter f;
+        gsr_get_filter(&f);
+        for (uint32_t i = 0; i < e->def->param_count; ++i) {
+            fx_parameter *p = &e->parameters[i];
+            if (!strcmp(p->desc->name, "vBlend")) {
+                memcpy(f.blend, p->value, 16);
+                gsr_shader_constants(0, (const float *)p->value, 1);
+            } else if (!strcmp(p->desc->name, "colorDiffuse0")) memcpy(f.diffuse, p->value, 16);
+            else if (!strcmp(p->desc->name, "texDiffuse0")) {
+                gsr_bind_texture(0, p->texture);
+            }
+        }
+        gsr_set_filter(&f);
+        return;
+    }
     d3d_device *device = (d3d_device *)void_com_host(e->device);
     for (int i = 0; i < e->mapping_count; ++i) {
         const fx_mapping *m = &e->mappings[i];
@@ -560,8 +622,14 @@ static void fx_apply_constants(fx_effect *e)
 COM_METHOD(fx, Begin, 3)
 {
     fx_effect *e = FX;
-    if (e->in_begin) return D3DERR_INVALIDCALL;
+    if (e->in_begin || (ARG(1) && !void_vm_writable(ARG(1), 4))) return D3DERR_INVALIDCALL;
     if (ARG(1)) MEM32(ARG(1)) = fx_techniques[e->def->first_technique + e->technique].pass_count;
+    if (gsr_fx_override) {
+        e->native_save = !(ARG(2) & 1u);
+        if (e->native_save) memset(&e->native_state.mask, 0, sizeof e->native_state.mask);
+        e->in_begin = 1;
+        return D3D_OK;
+    }
     if (!(ARG(2) & 1u)) {
         uint32_t out = void_galloc(4), args[2] = {0, out};
         if (fx_call(e, 59, 2, args)) {
@@ -585,8 +653,32 @@ COM_METHOD(fx, BeginPass, 2)
     const fx_technique *technique = &fx_techniques[e->def->first_technique + e->technique];
     if ((uint32_t)pass >= technique->pass_count) return D3DERR_INVALIDCALL;
     const fx_pass *definition = &technique->passes[pass];
+    if (gsr_fx_override && e->native_save) {
+        gsr_state_mask old = e->native_state.mask, needed = {0};
+        needed.filter = 1;
+        for (uint32_t i = 0; i < e->def->param_count; ++i)
+            if (!strcmp(e->parameters[i].desc->name, "texDiffuse0")) needed.tex[0] = 1;
+        for (uint32_t i = 0; i < definition->state_count; ++i) {
+            const fx_state_change *c = &definition->states[i];
+            if (c->kind == 0 && c->first < 210) needed.rs[c->first] = 1;
+            else if (c->kind == 1 && c->first < 8 && c->second < 33) needed.tss[c->first][c->second] = 1;
+            else if (c->kind == 2 && c->first < 8 && c->second < 14) needed.ss[c->first][c->second] = 1;
+        }
+        uint8_t *m = (uint8_t *)&e->native_state.mask;
+        const uint8_t *was = (const uint8_t *)&old, *want = (const uint8_t *)&needed;
+        int added = 0;
+        for (size_t i = 0; i < sizeof old; ++i) { m[i] = want[i] && !was[i]; added |= m[i]; }
+        if (added) gsr_effect_capture(&e->native_state);
+        for (size_t i = 0; i < sizeof old; ++i) m[i] |= was[i];
+    }
     for (uint32_t i = 0; i < definition->state_count; ++i) {
         const fx_state_change *change = &definition->states[i];
+        if (gsr_fx_override) {
+            if (change->kind == 0) gsr_set_rs(change->first, change->value);
+            else if (change->kind == 1) gsr_set_tss(change->first, change->second, change->value);
+            else if (change->kind == 2) gsr_set_ss(change->first, change->second, change->value);
+            continue;
+        }
         uint32_t args[2] = {change->first, change->value};
         if (change->kind == 0) fx_call(e, 57, 2, args);
         else if (change->kind == 1) { uint32_t state[3] = {change->first, change->second, change->value}; fx_call(e, 67, 3, state); }
@@ -595,13 +687,17 @@ COM_METHOD(fx, BeginPass, 2)
     }
     int slot = (int)technique->first_pass + pass;
     uint32_t vs = e->shader_objects[slot][0], ps = e->shader_objects[slot][1];
-    fx_call(e, 92, 1, &vs);
-    fx_call(e, 107, 1, &ps);
+    if (gsr_fx_override) gsr_shader_bind(ps);
+    else { fx_call(e, 92, 1, &vs); fx_call(e, 107, 1, &ps); }
+    if (d3d_census_note && !gsr_fx_override) {
+        d3d_device *device = (d3d_device *)void_com_host(e->device);
+        d3d_census_note(device->st.ps, device->st.vs, technique->name, definition->name);
+    }
     e->in_pass = 1;
     fx_apply_constants(e);
     return D3D_OK;
 }
-COM_METHOD(fx, CommitChanges, 1) { fx_apply_constants(FX); return D3D_OK; }
+COM_METHOD(fx, CommitChanges, 1) { if (FX->in_pass) fx_apply_constants(FX); return D3D_OK; }
 COM_METHOD(fx, EndPass, 1) { if (!FX->in_pass) return D3DERR_INVALIDCALL; FX->in_pass = 0; return D3D_OK; }
 
 COM_METHOD(fx, End, 1)
@@ -609,6 +705,13 @@ COM_METHOD(fx, End, 1)
     fx_effect *e = FX;
     if (!e->in_begin || e->in_pass) return D3DERR_INVALIDCALL;
     e->in_begin = 0;
+    if (gsr_fx_override) {
+        if (e->native_save) {
+            if (e->native_state.mask.filter) gsr_effect_restore(&e->native_state);
+            e->native_save = 0;
+        }
+        return D3D_OK;
+    }
     if (e->state_block) {
         uint32_t out = void_galloc(4), args[1] = {out};
         fx_call(e, 61, 1, args);
@@ -627,7 +730,12 @@ COM_METHOD(fx, End, 1)
     }
     return D3D_OK;
 }
-COM_METHOD(fx, GetDevice, 2) { void_com_addref((void_com_object *)void_com_host(FX->device)); MEM32(ARG(1)) = FX->device; return D3D_OK; }
+COM_METHOD(fx, GetDevice, 2) {
+    if (!ARG(1) || !void_vm_writable(ARG(1), 4)) return D3DERR_INVALIDCALL;
+    if (gsr_fx_override) gsr_shader_addref(FX->device);
+    else void_com_addref((void_com_object *)void_com_host(FX->device));
+    MEM32(ARG(1)) = FX->device; return D3D_OK;
+}
 COM_METHOD(fx, OnLostDevice, 1) { return D3D_OK; }
 COM_METHOD(fx, OnResetDevice, 1) { return D3D_OK; }
 COM_METHOD(fx, SetStateManager, 2) { return fx_not_implemented(FX, __func__); }
@@ -674,6 +782,21 @@ COM_METHOD(pool, Release, 1) { fx_pool *p = (fx_pool *)void_com_host(THIS_); ret
 static const void_fn pool_methods[] = { pool_QueryInterface, pool_AddRef, pool_Release };
 static void_com_class pool_class = { "ID3DXEffectPool", 3, pool_methods, 0 };
 
+extern int g_gsr_native;
+extern uint32_t gsr_effect_create_guest(void);
+
+#ifdef GSR_NO_LEGACY
+extern uint32_t gsr_effect_pool_guest(void);
+WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateEffectPool, 1)
+{
+    return gsr_effect_pool_guest();
+}
+
+WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateEffect, 9)
+{
+    return gsr_effect_create_guest();
+}
+#else
 WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateEffectPool, 1)
 {
     fx_pool *pool = (fx_pool *)calloc(1, sizeof *pool);
@@ -683,6 +806,9 @@ WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateEffectPool, 1)
 
 WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateEffect, 9)
 {
+    /* Register-indirect imports (mov edi,[IAT]; call edi) skip the vcall hook and
+     * land here. A gsr device cell is not a COM object; void_com_host would fatal. */
+    if (g_gsr_native) return gsr_effect_create_guest();
     const fx_effect_def *def = NULL;
     for (uint32_t i = 0; i < fx_effect_def_count; ++i) if (fx_effects[i].size == ARG(2)) { def = &fx_effects[i]; break; }
     if (!ARG(0) || !ARG(1) || !def || rd32(GPTR(ARG(1))) != 0xFEFF0901u || !ARG(7)) {
@@ -739,6 +865,89 @@ WINAPI_EXPORT("d3dx9_43.dll", D3DXCreateEffect, 9)
         def->technique_count, def->param_count, e->mapping_count);
     return D3D_OK;
 }
+#endif
+
+/* Native effects share descriptor tables and own bytecode; shader cells carry semantic ids. */
+void *gsr_fx_build(uint32_t device, uint32_t src, uint32_t size, uint32_t pool)
+{
+    const fx_effect_def *def = NULL;
+    for (uint32_t i = 0; i < fx_effect_def_count; ++i) if (fx_effects[i].size == size) { def = &fx_effects[i]; break; }
+    if (!device || !src || !def || rd32(GPTR(src)) != 0xFEFF0901u) {
+        void_log("[gsr] unsupported compiled effect %08X size %u", src, size);
+        return NULL;
+    }
+    fx_effect *e = (fx_effect *)calloc(1, sizeof *e);
+    if (!e) return NULL;
+    e->def = def;
+    e->device = device;
+    gsr_shader_set_device(device);
+    e->pool = pool;
+    e->parameters = (fx_parameter *)calloc(def->param_count ? def->param_count : 1, sizeof *e->parameters);
+    for (uint32_t i = 0; i < def->technique_count; ++i) {
+        const fx_technique *t = &fx_techniques[def->first_technique + i];
+        if (t->first_pass + t->pass_count > e->pass_slots) e->pass_slots = t->first_pass + t->pass_count;
+    }
+    if (!e->pass_slots) e->pass_slots = 1;
+    e->shader_objects = (uint32_t (*)[2])calloc(e->pass_slots, sizeof *e->shader_objects);
+    e->shader_bytecode = (uint32_t (*)[2])calloc(e->pass_slots, sizeof *e->shader_bytecode);
+    for (uint32_t i = 0; i < def->param_count; ++i) {
+        e->parameters[i].desc = &fx_params[def->first_param + i];
+        e->parameters[i].value = (uint8_t *)calloc(1, fx_param_bytes(e->parameters[i].desc));
+        if (!strcmp(e->parameters[i].desc->name, "colorDiffuse0")) {
+            float white[4] = {1,1,1,1};
+            memcpy(e->parameters[i].value, white, 16);
+        }
+    }
+    for (uint32_t technique = 0; technique < def->technique_count; ++technique) {
+        const fx_technique *t = &fx_techniques[def->first_technique + technique];
+        for (uint32_t pass = 0; pass < t->pass_count; ++pass) {
+            int slot = (int)t->first_pass + (int)pass;
+            int indices[2] = {t->passes[pass].vs, t->passes[pass].ps};
+            for (int pixel = 0; pixel < 2; ++pixel) {
+                int blob = indices[pixel];
+                if (blob < 0 || (uint32_t)slot >= e->pass_slots) continue;
+                uint32_t code = void_galloc(fx_blobs[blob].size);
+                memcpy(GPTR(code), fx_blobs[blob].data, fx_blobs[blob].size);
+                e->shader_bytecode[slot][pixel] = code;
+                if (pixel) {
+                    uint32_t mode = fx_pixel_filter_modes[blob];
+                    if (!mode) mode = 32u + (uint32_t)blob;
+                    e->shader_objects[slot][pixel] = gsr_shader_handle(mode);
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < fx_blob_count; ++i)
+        fx_add_mappings(e, (rd32(fx_blobs[i].data) & 0xFFFF0000u) == 0xFFFF0000u, &fx_blobs[i]);
+    void_log("[gsr] effect %u: %u techniques, %u parameters", def->size, def->technique_count, def->param_count);
+    return e;
+}
+
+void gsr_fx_free(void *effect)
+{
+    fx_effect *e = (fx_effect *)effect;
+    if (!e) return;
+    if (e->native_save && e->native_state.mask.filter) gsr_guest_release(e->native_state.ps);
+    for (uint32_t i = 0; i < e->def->param_count; ++i) {
+        gsr_guest_release(e->parameters[i].texture);
+        free(e->parameters[i].value);
+    }
+    free(e->parameters);
+    for (uint32_t slot = 0; slot < e->pass_slots; ++slot) for (int pixel = 0; pixel < 2; ++pixel)
+        if (e->shader_bytecode[slot][pixel]) void_gfree(e->shader_bytecode[slot][pixel]);
+    free(e->shader_objects);
+    free(e->shader_bytecode);
+    free(e->mappings);
+    free(e);
+}
+
+void gsr_fx_use(void *effect) { gsr_fx_override = (fx_effect *)effect; }
+
+void gsr_fx_call_raw(int slot)
+{
+    if (slot < 0 || (size_t)slot >= sizeof effect_methods / sizeof effect_methods[0]) return;
+    effect_methods[slot]();
+}
 
 WINAPI_EXPORT("d3dx9_43.dll", D3DXGetShaderSamplers, 3)
 {
@@ -759,3 +968,5 @@ WINAPI_EXPORT("d3dx9_43.dll", D3DXGetShaderSamplers, 3)
     MEM32(ARG(2)) = written;
     return written <= capacity ? D3D_OK : D3DERR_MOREDATA;
 }
+
+uint32_t gsr_shader_samplers_body(void) { return D3DXGetShaderSamplers_impl(); }

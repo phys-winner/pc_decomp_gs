@@ -5,6 +5,10 @@
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
 
 typedef struct {
     JavaVM *vm;
@@ -30,6 +34,16 @@ static int32_t (*stream_capacity)(AAudioStream *);
 static int32_t (*stream_burst)(AAudioStream *);
 static int64_t (*stream_written)(AAudioStream *);
 static int64_t (*stream_read)(AAudioStream *);
+static int32_t (*stream_xrun)(AAudioStream *);
+static aaudio_result_t (*stream_timestamp)(AAudioStream *, clockid_t, int64_t *, int64_t *);
+static int32_t (*stream_sharing)(AAudioStream *);
+static int32_t (*stream_perfmode)(AAudioStream *);
+static int32_t (*stream_rate_get)(AAudioStream *);
+static int32_t (*stream_format_get)(AAudioStream *);
+static int32_t (*stream_channels_get)(AAudioStream *);
+static int32_t (*stream_cap_get)(AAudioStream *);
+static void (*builder_sharing)(AAudioStreamBuilder *, int32_t);
+static int32_t (*stream_set_buffer)(AAudioStream *, int32_t);
 static int loaded;
 
 static int load_native(void)
@@ -56,39 +70,78 @@ static int load_native(void)
     LOAD(stream_written, "AAudioStream_getFramesWritten");
     LOAD(stream_read, "AAudioStream_getFramesRead");
 #undef LOAD
+    /* API 26 queries. Missing symbols keep the stream; callers null-check. */
+    *(void **)(&stream_xrun) = dlsym(library, "AAudioStream_getXRunCount");
+    *(void **)(&stream_timestamp) = dlsym(library, "AAudioStream_getTimestamp");
+    *(void **)(&stream_sharing) = dlsym(library, "AAudioStream_getSharingMode");
+    *(void **)(&stream_perfmode) = dlsym(library, "AAudioStream_getPerformanceMode");
+    *(void **)(&stream_rate_get) = dlsym(library, "AAudioStream_getSampleRate");
+    *(void **)(&stream_format_get) = dlsym(library, "AAudioStream_getFormat");
+    *(void **)(&stream_channels_get) = dlsym(library, "AAudioStream_getChannelCount");
+    *(void **)(&stream_cap_get) = dlsym(library, "AAudioStream_getBufferCapacityInFrames");
+    /* Optional. A missing symbol keeps the stream on the shared/none path. */
+    *(void **)(&builder_sharing) = dlsym(library, "AAudioStreamBuilder_setSharingMode");
+    *(void **)(&stream_set_buffer) = dlsym(library, "AAudioStream_setBufferSizeInFrames");
     return 1;
+}
+
+static AAudioStream *open_attempt(int32_t share, int32_t perf, int use_share, aaudio_result_t *err)
+{
+    AAudioStreamBuilder *builder = NULL;
+    aaudio_result_t result = create_builder(&builder);
+    if (result != AAUDIO_OK || !builder) {
+        *err = result;
+        return NULL;
+    }
+    builder_format(builder, AAUDIO_FORMAT_PCM_I16);
+    builder_channels(builder, 2);
+    builder_rate(builder, 48000);
+    /* 1920 matches the shared/none buffer this device already ran with
+     * zero xruns. A 4096 request plus setBufferSize(2 * burst) opened a
+     * 192-frame low-latency stream that underran. */
+    builder_capacity(builder, 1920);
+    builder_performance(builder, perf);
+    if (use_share && builder_sharing) builder_sharing(builder, share);
+    AAudioStream *native = NULL;
+    result = builder_open(builder, &native);
+    if (result == AAUDIO_OK && native) result = stream_start(native);
+    builder_delete(builder);
+    if (result != AAUDIO_OK) {
+        if (native) stream_close(native);
+        *err = result;
+        return NULL;
+    }
+    *err = AAUDIO_OK;
+    return native;
 }
 
 static void *open_native(void)
 {
     audio_stream *stream = (audio_stream *)calloc(1, sizeof *stream);
     if (!stream) return NULL;
-    AAudioStreamBuilder *builder = NULL;
-    aaudio_result_t result = create_builder(&builder);
-    if (result != AAUDIO_OK || !builder) {
-        void_log("[audio] AAudio builder creation failed: %d", result);
+    /* Shared, performance mode none, capacity 1920, buffer left at the
+     * driver default. Low latency with buffer = 2 bursts was measured:
+     * exclusive (burst 96, buffer 192) xruns 0/14/40/41/50 per 10 s, and
+     * shared low latency (same burst and buffer) xruns 0/44/59/85 per 10 s,
+     * both with the mixer paced to one burst. Neither is requested. */
+    (void)stream_set_buffer;
+    aaudio_result_t err = AAUDIO_OK;
+    AAudioStream *native = open_attempt(AAUDIO_SHARING_MODE_SHARED,
+        AAUDIO_PERFORMANCE_MODE_NONE, builder_sharing != NULL, &err);
+    if (!native) {
+        void_log("[audio] AAudio open/start failed: %d; using AudioTrack", err);
         free(stream);
         return NULL;
     }
-    builder_format(builder, AAUDIO_FORMAT_PCM_I16);
-    builder_channels(builder, 2);
-    builder_rate(builder, 48000);
-    builder_capacity(builder, 1920);
-    builder_performance(builder, AAUDIO_PERFORMANCE_MODE_NONE);
-    AAudioStream *native = NULL;
-    result = builder_open(builder, &native);
-    if (result == AAUDIO_OK && native) result = stream_start(native);
-    if (result != AAUDIO_OK) {
-        void_log("[audio] AAudio open/start failed: %d; using AudioTrack", result);
-        if (native) stream_close(native);
-        builder_delete(builder);
-        free(stream);
-        return NULL;
-    }
-    builder_delete(builder);
     stream->stream = native;
     stream->capacity = stream_capacity(native);
-    void_log("[audio] AAudio started: burst %d, buffer %d", stream_burst(native), stream->capacity);
+    int32_t burst = stream_burst(native);
+    int32_t share = stream_sharing ? stream_sharing(native) : -1;
+    int32_t perf = stream_perfmode ? stream_perfmode(native) : -1;
+    int32_t cap = stream_cap_get ? stream_cap_get(native) : -1;
+    void_log("[audio] AAudio started: asked shared+none share %d perf %d buf default; got share %d perf %d burst %d buffer %d cap %d",
+        AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE,
+        share, perf, burst, stream->capacity, cap);
     return stream;
 }
 
@@ -234,6 +287,49 @@ uint32_t aaudio_compat_available(void *opaque)
     }
     uint64_t queued = stream->written >= read ? stream->written - read : 0;
     return queued < (uint64_t)stream->capacity ? (uint32_t)(stream->capacity - queued) : 0;
+}
+
+int64_t aaudio_compat_frames_written(void *opaque)
+{
+    audio_stream *stream = (audio_stream *)opaque;
+    if (!stream) return 0;
+    if (stream->stream && stream_written) return stream_written(stream->stream);
+    return (int64_t)stream->written;
+}
+
+int32_t aaudio_compat_xrun_count(void *opaque)
+{
+    audio_stream *stream = (audio_stream *)opaque;
+    if (!stream || !stream->stream || !stream_xrun) return -1;
+    return stream_xrun(stream->stream);
+}
+
+int aaudio_compat_timestamp(void *opaque, int64_t *frame_position, int64_t *time_ns)
+{
+    audio_stream *stream = (audio_stream *)opaque;
+    if (!stream || !stream->stream || !stream_timestamp || !frame_position || !time_ns) return 0;
+    return stream_timestamp(stream->stream, CLOCK_MONOTONIC, frame_position, time_ns) == AAUDIO_OK;
+}
+
+int aaudio_compat_describe(void *opaque, int32_t out[8])
+{
+    audio_stream *stream = (audio_stream *)opaque;
+    if (!stream || !out) return 0;
+    for (int i = 0; i < 8; ++i) out[i] = -1;
+    if (!stream->stream) {
+        out[2] = 48000; out[3] = AAUDIO_FORMAT_PCM_I16; out[4] = 2;
+        out[5] = stream->capacity; out[6] = stream->capacity; out[7] = stream->capacity;
+        return 1;
+    }
+    if (stream_sharing) out[0] = stream_sharing(stream->stream);
+    if (stream_perfmode) out[1] = stream_perfmode(stream->stream);
+    out[2] = stream_rate_get ? stream_rate_get(stream->stream) : 48000;
+    if (stream_format_get) out[3] = stream_format_get(stream->stream);
+    if (stream_channels_get) out[4] = stream_channels_get(stream->stream);
+    if (stream_burst) out[5] = stream_burst(stream->stream);
+    out[6] = stream_capacity ? stream_capacity(stream->stream) : stream->capacity;
+    if (stream_cap_get) out[7] = stream_cap_get(stream->stream);
+    return 1;
 }
 
 #endif

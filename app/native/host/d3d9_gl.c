@@ -3,6 +3,8 @@
 #include "d3d9_internal.h"
 #include "grief_menu.h"
 #include "d3d9_present.h"
+#include "gsr.h"
+#include <string.h>
 #include <time.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -25,7 +27,9 @@ static GLuint unit_tex[32], unit_sampler[32];
 static GLenum unit_target[32];
 static int active_unit = -1;
 static int anisotropic_supported;
-static uint64_t draw_calls;   /* for the per-frame statistics */
+static uint64_t draw_calls;   /* D3D draws, for the per-frame statistics */
+static uint64_t gl_draw_calls; /* glDraw* inside d3d_gl_draw */
+static uint64_t quads_merged;  /* sprite quads appended onto a non-empty batch */
 static uint64_t vb_upload_calls, vb_upload_bytes, vb_upload_frame_bytes, vb_upload_peak_bytes, vb_sparse_calls, vb_sparse_saved;
 typedef struct { GLuint buffer; GLint size; GLenum type; GLboolean norm; GLsizei stride; uintptr_t offset; GLuint divisor; } attr_state;
 static attr_state attr_cache[16];
@@ -73,8 +77,10 @@ static void worker_gl_destroy(void *opaque)
     worker_gl_resource *resource = opaque;
     EGLContext context = resource->context;
     EGLSurface surface = resource->surface;
-    if (eglGetCurrentContext() == context)
+    if (eglGetCurrentContext() == context) {
+        d3d_batch_flush(g_d3d_device);
         eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
     /* Thread teardown runs after leaving the guest machine. Retire its CPU
      * cache on the next serialized GL call, before EGL can reuse its handle. */
     pthread_mutex_lock(&retired_context_lock);
@@ -144,6 +150,8 @@ static void follow_window(void)
     uint32_t serial;
     void *window = void_android_window_current(&serial, 0);
     if (serial == egl_window_serial) return;
+    /* The window rebind is an eglMakeCurrent. Submit quads on the context that recorded them. */
+    d3d_batch_flush(g_d3d_device);
     frame_deadline_ns = 0;
     raster_state_valid = 0;
     EGLContext current = eglGetCurrentContext();
@@ -180,14 +188,17 @@ int d3d_gl_make_current(void)
     if ((worker_context != EGL_NO_CONTEXT && current == worker_context) ||
         (worker_context == EGL_NO_CONTEXT && current == egl_context)) {
         if (current == worker_context && worker_window && egl_surface != EGL_NO_SURFACE &&
-            eglGetCurrentSurface(EGL_DRAW) != egl_surface &&
-            !eglMakeCurrent(egl_display, egl_surface, egl_surface, worker_context)) {
-            void_log("[gl] cannot select the window surface: %04X", eglGetError());
-            return 0;
+            eglGetCurrentSurface(EGL_DRAW) != egl_surface) {
+            d3d_batch_flush(g_d3d_device);
+            if (!eglMakeCurrent(egl_display, egl_surface, egl_surface, worker_context)) {
+                void_log("[gl] cannot select the window surface: %04X", eglGetError());
+                return 0;
+            }
         }
         d3d_gl_context_bound();
         return 1;
     }
+    if (current != EGL_NO_CONTEXT) d3d_batch_flush(g_d3d_device);
     if (worker_context == EGL_NO_CONTEXT) {
         pthread_once(&worker_gl_key_once, worker_gl_key_init);
         const EGLint attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_CONTEXT_MINOR_VERSION_KHR, egl_context_minor, EGL_NONE };
@@ -227,6 +238,7 @@ void d3d_gl_release_current(void)
 {
     EGLContext current = eglGetCurrentContext();
     if (current != EGL_NO_CONTEXT && (current == egl_context || current == worker_context)) {
+        d3d_batch_flush(g_d3d_device);
         eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         VLOG("[gl] context released on thread %u", void_thread_id());
     }
@@ -367,6 +379,7 @@ static uint32_t shader_tag(const void *shader)
 static int trace_memory;
 static void trace_dump(d3d_device *d, d3d_surface *s, const char *why)
 {
+    d3d_batch_flush(d);
     if (!s || !s->fmt || s->fmt->depth) return;
     uint32_t w = s->width, h = s->height, rect[4] = { 0, 0, w, h };
     float *px = (float *)malloc((size_t)w * h * 16);
@@ -453,10 +466,62 @@ typedef struct {
     uint32_t enabled;
     GLuint elem;
     uint32_t texture_generation;
+    GLuint program;                 /* glUseProgram tracker, FB_UNKNOWN if unset */
+    GLuint bound_draw, bound_read;  /* GL_DRAW/READ_FRAMEBUFFER bindings */
+    float const_value[16][4];
+    uint32_t const_valid;
 } gl_context_state;
 static gl_context_state *gl_states, *gl_state;
 static unsigned gl_state_count;
 static uint32_t gl_texture_generation;
+/* Live mirror of the EGL context that last ran through d3d_gl_context_bound. */
+static GLuint gl_program = FB_UNKNOWN;
+static GLuint bound_draw_fbo = FB_UNKNOWN, bound_read_fbo = FB_UNKNOWN;
+static float const_attr_value[16][4];
+static uint32_t const_attr_valid;
+
+void d3d_gl_use_program(GLuint program)
+{
+    if (gl_program == program) return;
+    glUseProgram(program);
+    gl_program = program;
+}
+
+/* GSR binds its batch program with glUseProgram directly. Forget the cached
+ * program so the next d3d_gl_use_program (present) really rebinds; otherwise
+ * present uniforms land on the batch program's sampler locations (Mali
+ * rejects that with GL_INVALID_OPERATION and the present draw is lost). */
+void d3d_gl_forget_program(void)
+{
+    gl_program = FB_UNKNOWN;
+}
+
+void d3d_gl_bind_framebuffer(GLenum target, GLuint framebuffer)
+{
+    if (target == GL_FRAMEBUFFER) {
+        if (bound_draw_fbo == framebuffer && bound_read_fbo == framebuffer) return;
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        bound_draw_fbo = bound_read_fbo = framebuffer;
+    } else if (target == GL_DRAW_FRAMEBUFFER) {
+        if (bound_draw_fbo == framebuffer) return;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+        bound_draw_fbo = framebuffer;
+    } else {
+        if (bound_read_fbo == framebuffer) return;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+        bound_read_fbo = framebuffer;
+    }
+}
+
+static void attrib_const(GLuint index, float x, float y, float z, float w)
+{
+    if (index >= 16) { glVertexAttrib4f(index, x, y, z, w); return; }
+    float v[4] = { x, y, z, w };
+    if ((const_attr_valid & (1u << index)) && !memcmp(const_attr_value[index], v, sizeof v)) return;
+    glVertexAttrib4f(index, x, y, z, w);
+    memcpy(const_attr_value[index], v, sizeof v);
+    const_attr_valid |= 1u << index;
+}
 
 static void d3d_gl_retire_contexts(void)
 {
@@ -495,6 +560,9 @@ static void d3d_gl_context_bound(void)
         memcpy(gl_state->target, unit_target, sizeof unit_target); gl_state->active_unit = active_unit;
         memcpy(gl_state->attrs, attr_cache, sizeof attr_cache); gl_state->attrs_ready = attr_cache_ready;
         gl_state->enabled = enabled_attribs; gl_state->elem = elem_buffer;
+        gl_state->program = gl_program; gl_state->bound_draw = bound_draw_fbo; gl_state->bound_read = bound_read_fbo;
+        memcpy(gl_state->const_value, const_attr_value, sizeof const_attr_value);
+        gl_state->const_valid = const_attr_valid;
     }
     unsigned slot = 0;
     while (slot < gl_state_count && gl_states[slot].context != context) ++slot;
@@ -507,6 +575,9 @@ static void d3d_gl_context_bound(void)
         gl_states[slot].context = context;
         gl_states[slot].buf_count = -1;
         gl_states[slot].elem = FB_UNKNOWN;
+        gl_states[slot].program = FB_UNKNOWN;
+        gl_states[slot].bound_draw = FB_UNKNOWN;
+        gl_states[slot].bound_read = FB_UNKNOWN;
         gl_states[slot].active_unit = -1;
         for (int i = 0; i < 4; ++i) gl_states[slot].color[i].tex = FB_UNKNOWN;
         gl_states[slot].depth.tex = FB_UNKNOWN;
@@ -522,6 +593,10 @@ static void d3d_gl_context_bound(void)
     memcpy(unit_target, gl_state->target, sizeof unit_target); active_unit = gl_state->active_unit;
     memcpy(attr_cache, gl_state->attrs, sizeof attr_cache); attr_cache_ready = gl_state->attrs_ready;
     enabled_attribs = gl_state->enabled; elem_buffer = gl_state->elem;
+    gl_program = gl_state->program; bound_draw_fbo = gl_state->bound_draw; bound_read_fbo = gl_state->bound_read;
+    memcpy(const_attr_value, gl_state->const_value, sizeof const_attr_value);
+    const_attr_valid = gl_state->const_valid;
+    d3d_ff_invalidate_uniforms();
     if (gl_state->texture_generation != gl_texture_generation) {
         for (int i = 0; i < 4; ++i) fb_color[i].tex = FB_UNKNOWN;
         fb_depth.tex = FB_UNKNOWN; fb_depth_point = FB_UNKNOWN;
@@ -533,6 +608,7 @@ static void d3d_gl_context_bound(void)
     if (g_d3d_device) g_d3d_device->fbo_dirty = 1;
     if (!vao) glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
+    gsr_selftest();
 }
 
 static fb_attachment attachment_of(d3d_surface *s)
@@ -677,7 +753,9 @@ void d3d_gl_bind_targets(d3d_device *dev)
 {
     ui_prepare_depth(dev);
     if (!fbo) glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    /* Same draw and read FBO, and the attachments have not changed. */
+    if (!dev->fbo_dirty && bound_draw_fbo == fbo && bound_read_fbo == fbo) return;
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, fbo);
     if (!dev->fbo_dirty) return;
     if (tracing(dev) && trace_rt != dev->rt[0]) {
         if (trace_rt) trace_dump(dev, trace_rt, "target done");
@@ -1503,18 +1581,266 @@ static GLenum gl_mode(uint32_t p)
 
 static uint64_t swap_ns;      /* time in eglSwapBuffers: vsync and the GPU catching up */
 
+/* Draw-path debug switches, read once: getenv() scans the environment, and
+ * the draw path asked for up to seven of them on every call. */
+enum { DBG_TRACE_SCENE = 1, DBG_FULL_UPLOAD = 2, DBG_TRACE_TEXTURES = 4, DBG_NOALPHA = 8,
+       DBG_NODEPTH = 16, DBG_NOCULL = 32, DBG_TRACE_DIFF = 64 };
+static unsigned draw_debug(void)
+{
+    static int ready;
+    static unsigned flags;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        unsigned f = 0;
+        if (getenv("VOID_TRACE_SCENE")) f |= DBG_TRACE_SCENE;
+        if (getenv("VOID_FULL_UPLOAD")) f |= DBG_FULL_UPLOAD;
+        if (getenv("VOID_TRACE_TEXTURES")) f |= DBG_TRACE_TEXTURES;
+        if (getenv("VOID_DEBUG_NOALPHA")) f |= DBG_NOALPHA;
+        if (getenv("VOID_DEBUG_NODEPTH")) f |= DBG_NODEPTH;
+        if (getenv("VOID_DEBUG_NOCULL")) f |= DBG_NOCULL;
+        if (getenv("VOID_TRACE_DIFF")) f |= DBG_TRACE_DIFF;
+        flags = f;
+        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    }
+    return flags;
+}
+
+/* Consecutive DrawPrimitiveUP triangle strips of 4 vertices with the same
+ * state become one indexed triangle list. Vertices are copied here: the guest
+ * pointer is dead when DrawPrimitiveUP returns. Replay goes back through
+ * d3d_gl_draw, so the ring upload and fixed-function state run once per batch. */
+#define BATCH_MAX_QUADS 4096u
+#define BATCH_MAX_STRIDE 512u
+typedef struct batch_key {
+    uint32_t rs[256];
+    uint32_t viewport[4];
+    float viewport_z[2];
+    uint32_t scissor[4];
+    d3d_surface *rt[4];
+    d3d_surface *ds;
+    uint32_t tss[8][33];
+    void *textures[20];
+    uint32_t tex_levels[20], tex_lod[20], tex_format[20], tex_rtype[20], tex_gl[20];
+    uint32_t ss[20][14];
+    void *decl, *vs, *ps;
+    uint32_t fvf;
+    uint32_t constants;
+    float xform_view[16], xform_proj[16], xform_tex[8][16], xform_world[16];
+    float material[17];
+    float lights[8][26];
+    int light_enable[8];
+    float clip_planes[6][4];
+    void *streams[15];
+    uint32_t stream_offset[15], stream_stride[15], stream_freq[15];
+    uint32_t stream0_freq;
+    uint32_t up_stride;
+    int ui_active;
+    d3d_device *ui_owner;
+    d3d_surface *ui_color, *ui_depth, *ui_backbuffer, *ui_depth_source;
+} batch_key;
+
+static uint8_t *batch_verts;
+static uint32_t batch_cap;
+static uint32_t batch_quads;
+static int batch_replaying;
+static uint32_t batch_stride;
+static d3d_device *batch_dev;
+static EGLContext batch_ctx;
+static batch_key batch_held, batch_probe;
+static uint16_t batch_indices[BATCH_MAX_QUADS * 6u];
+static pthread_mutex_t batch_mu;
+static pthread_once_t batch_once = PTHREAD_ONCE_INIT;
+
+static void batch_mu_init(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&batch_mu, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+static void batch_lock(void)
+{
+    pthread_once(&batch_once, batch_mu_init);
+    pthread_mutex_lock(&batch_mu);
+}
+
+static int batch_off(void)
+{
+    static int ready, off;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        const char *env = getenv("VOID_NO_BATCH");
+        off = env && env[0] == '1' && env[1] == '\0';
+        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    }
+    return off;
+}
+
+static void batch_capture(batch_key *k, d3d_device *d, uint32_t stride)
+{
+    memset(k, 0, sizeof *k);
+    memcpy(k->rs, d->st.rs, sizeof k->rs);
+    memcpy(k->viewport, d->st.viewport, sizeof k->viewport);
+    memcpy(k->viewport_z, d->st.viewport_z, sizeof k->viewport_z);
+    memcpy(k->scissor, d->st.scissor, sizeof k->scissor);
+    memcpy(k->rt, d->rt, sizeof k->rt);
+    k->ds = d->ds;
+    memcpy(k->tss, d->st.tss, sizeof k->tss);
+    for (int i = 0; i < 20; ++i) {
+        d3d_texture *t = (d3d_texture *)d->st.textures[i];
+        k->textures[i] = t;
+        if (!t) continue;
+        k->tex_levels[i] = t->levels;
+        k->tex_lod[i] = t->lod;
+        k->tex_format[i] = t->format;
+        k->tex_rtype[i] = t->rtype;
+        k->tex_gl[i] = t->gl;
+    }
+    memcpy(k->ss, d->st.ss, sizeof k->ss);
+    k->decl = d->st.decl;
+    k->vs = d->st.vs;
+    k->ps = d->st.ps;
+    k->fvf = d->st.fvf;
+    k->constants = d3d_constant_generation;
+    memcpy(k->xform_view, d->st.transforms[2], sizeof k->xform_view);
+    memcpy(k->xform_proj, d->st.transforms[3], sizeof k->xform_proj);
+    memcpy(k->xform_tex, d->st.transforms[16], sizeof k->xform_tex);
+    memcpy(k->xform_world, d->st.transforms[256], sizeof k->xform_world);
+    memcpy(k->material, d->st.material, sizeof k->material);
+    memcpy(k->lights, d->st.lights, sizeof k->lights);
+    memcpy(k->light_enable, d->st.light_enable, sizeof k->light_enable);
+    memcpy(k->clip_planes, d->st.clip_planes, sizeof k->clip_planes);
+    for (int i = 1; i < 16; ++i) {
+        k->streams[i - 1] = d->st.streams[i];
+        k->stream_offset[i - 1] = d->st.stream_offset[i];
+        k->stream_stride[i - 1] = d->st.stream_stride[i];
+        k->stream_freq[i - 1] = d->st.stream_freq[i];
+    }
+    k->stream0_freq = d->st.stream_freq[0];
+    k->up_stride = stride;
+    k->ui_active = ui_active;
+    k->ui_owner = ui_owner;
+    k->ui_color = ui_color;
+    k->ui_depth = ui_depth;
+    k->ui_backbuffer = ui_backbuffer;
+    k->ui_depth_source = ui_depth_source;
+}
+
+/* One [trace] draw line per D3D draw, including quads that only get appended. */
+static void batch_trace_line(d3d_device *d, d3d_shader *vs, d3d_shader *ps, uint32_t primitive,
+    uint32_t vertex_count, int indexed)
+{
+    if (!tracing(d)) return;
+    uint32_t ck = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
+    char tex[256];
+    size_t tn = 0;
+    tex[0] = 0;
+    int ff = !vs && !ps;
+    for (int s2 = 0; s2 < 8 && tn + 24 < sizeof tex; ++s2) {
+        if (ff && d->st.tss[s2][1] == 1) break;
+        d3d_texture *t = (d3d_texture *)d->st.textures[s2];
+        if (!t) continue;
+        tn += (size_t)snprintf(tex + tn, sizeof tex - tn, " s%d=%ux%u/%u", s2, t->width, t->height, t->format);
+    }
+    void_log("[trace] draw from %08X prim %u count %u%s vs %08X ps %08X%s blend %u(%u,%u) z %u/%u/%u cull %u cw %X vp %u,%u %ux%u%s",
+        g_icall_from[ck], primitive, vertex_count, indexed ? " indexed" : "", shader_tag(vs), shader_tag(ps),
+        ff ? " (ff)" : "", d->st.rs[27], d->st.rs[19], d->st.rs[20], d->st.rs[7], d->st.rs[14], d->st.rs[23],
+        d->st.rs[22], d->st.rs[168], d->st.viewport[0], d->st.viewport[1], d->st.viewport[2], d->st.viewport[3], tex);
+}
+
+static void batch_replay_locked(void)
+{
+    uint32_t n = __atomic_load_n(&batch_quads, __ATOMIC_RELAXED);
+    if (!n || batch_replaying) return;
+    uint32_t stride = batch_stride;
+    d3d_device *dev = batch_dev;
+    __atomic_store_n(&batch_replaying, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&batch_quads, 0, __ATOMIC_RELEASE);
+    for (uint32_t q = 0; q < n; ++q) {
+        uint16_t b = (uint16_t)(q * 4u);
+        uint16_t *ix = batch_indices + q * 6u;
+        /* D3D and GL strips: (v0,v1,v2) then (v1,v3,v2). (v1,v2,v3) flips the second triangle. */
+        ix[0] = b; ix[1] = (uint16_t)(b + 1u); ix[2] = (uint16_t)(b + 2u);
+        ix[3] = (uint16_t)(b + 1u); ix[4] = (uint16_t)(b + 3u); ix[5] = (uint16_t)(b + 2u);
+    }
+    d3d_gl_draw(dev, 4, 0, n * 6u, n * 2u, 1, 0, 0, 0, batch_verts, stride, batch_indices, 0);
+    __atomic_store_n(&batch_replaying, 0, __ATOMIC_RELEASE);
+}
+
+void d3d_batch_flush(d3d_device *dev)
+{
+    (void)dev;
+#ifdef GSR_NO_LEGACY
+    /* Native draws do not enter the COM batcher. Replaying it would call the
+     * unlinked fixed-function and MojoShader paths. */
+#else
+    if (!__atomic_load_n(&batch_quads, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&batch_replaying, __ATOMIC_ACQUIRE)) return;
+    batch_lock();
+    if (__atomic_load_n(&batch_quads, __ATOMIC_RELAXED) && !batch_replaying) batch_replay_locked();
+    pthread_mutex_unlock(&batch_mu);
+#endif
+}
+
+/* 1 when this draw was absorbed. The caller flushes and draws when this returns 0. */
+static int batch_accept(d3d_device *d, uint32_t primitive, uint32_t vertex_count, int indexed,
+    const void *vertices, uint32_t stride, d3d_shader *vs, d3d_shader *ps)
+{
+    if (batch_off() || batch_replaying || indexed || primitive != 5 || vertex_count != 4 || !vertices ||
+        !stride || stride > BATCH_MAX_STRIDE || (d->st.stream_freq[0] & 0xC0000000u))
+        return 0;
+    batch_lock();
+    EGLContext ctx = eglGetCurrentContext();
+    batch_capture(&batch_probe, d, stride);
+    int same = __atomic_load_n(&batch_quads, __ATOMIC_RELAXED) && batch_dev == d && batch_ctx == ctx &&
+        !memcmp(&batch_probe, &batch_held, sizeof batch_probe);
+    if (!same && __atomic_load_n(&batch_quads, __ATOMIC_RELAXED)) batch_replay_locked();
+    if (__atomic_load_n(&batch_quads, __ATOMIC_RELAXED) >= BATCH_MAX_QUADS) batch_replay_locked();
+    uint32_t n = __atomic_load_n(&batch_quads, __ATOMIC_RELAXED);
+    uint32_t bytes = (n + 1u) * 4u * stride;
+    if (batch_cap < bytes) {
+        uint32_t cap = batch_cap ? batch_cap : 64u * 4u * stride;
+        while (cap < bytes) cap *= 2u;
+        uint8_t *grown = (uint8_t *)realloc(batch_verts, cap);
+        if (!grown) {
+            pthread_mutex_unlock(&batch_mu);
+            return 0;
+        }
+        batch_verts = grown;
+        batch_cap = cap;
+    }
+    if (!n) {
+        batch_held = batch_probe;
+        batch_dev = d;
+        batch_ctx = ctx;
+        batch_stride = stride;
+    } else {
+        __atomic_fetch_add(&quads_merged, 1, __ATOMIC_RELAXED);
+    }
+    memcpy(batch_verts + (size_t)n * 4u * stride, vertices, (size_t)4u * stride);
+    __atomic_store_n(&batch_quads, n + 1u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&batch_mu);
+    batch_trace_line(d, vs, ps, primitive, vertex_count, indexed);
+    return 1;
+}
+
 int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count,
     uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index,
     const void *up_vertices, uint32_t up_stride, const void *up_indices, int up_index32)
 {
     (void)prim_count; (void)min_index;
     if (!d3d_gl_make_current()) return 0;
+    /* Game draws, not the quad-batch replay. Off unless VOID_D3D_CENSUS=1. */
+    if (__builtin_expect(void_d3d_census, 0) && !batch_replaying)
+        d3d_census_draw(d, primitive, vertex_count, indexed, up_vertices, up_stride);
     int void_grief_menu_suppress_item(const void *vertices, uint32_t stride);
-    if (primitive == 5 && vertex_count == 4 && d->rt[0] == d->backbuffer &&
+    if (!batch_replaying && primitive == 5 && vertex_count == 4 && d->rt[0] == d->backbuffer &&
         void_grief_menu_suppress_item(up_vertices, up_stride)) return D3D_OK;
-    ++draw_calls;
-    if (getenv("VOID_TRACE_SCENE") && void_perf_calls(VOID_PERF_FILE_READ) - trace_read_base > 10000)
-        trace_frame = d->frame;
+    if (!batch_replaying) {
+        ++draw_calls;
+        if ((draw_debug() & DBG_TRACE_SCENE) && void_perf_calls(VOID_PERF_FILE_READ) - trace_read_base > 10000)
+            trace_frame = d->frame;
+    }
     d3d_shader *vs = (d3d_shader *)d->st.vs, *ps = (d3d_shader *)d->st.ps;
     /* POSITIONT vertices are already transformed: D3D9 runs no vertex shader
      * for them (Wine: use_vs() is false for a position_transformed
@@ -1527,17 +1853,21 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
                 break;
             }
     }
-    if (ui_quad_depth) ui_promote(d);
+    if (!batch_replaying && ui_quad_depth) ui_promote(d);
+    d->hud_offset_x = 0.0f;
+    uint8_t expanded[4 * 28];
+    int void_grief_quad_adjust(const d3d_device *, const void *, uint32_t, uint8_t *);
+    if (!batch_replaying && up_vertices && primitive == 5 && vertex_count == 4 &&
+        void_grief_quad_adjust(d, up_vertices, up_stride, expanded)) up_vertices = expanded;
+    if (!batch_replaying &&
+        batch_accept(d, primitive, vertex_count, indexed, up_vertices, up_stride, vs, ps))
+        return 1;
+    if (!batch_replaying) d3d_batch_flush(d);
     d3d_gl_bind_targets(d);
     d3d_gl_apply_state(d);
     int attr_count;
     const int *attr_usage, *attr_index, *ps_types, *vs_types;
     uint32_t ps_samplers, vs_samplers;
-    d->hud_offset_x = 0.0f;
-    uint8_t expanded[4 * 28];
-    int void_grief_quad_adjust(const d3d_device *, const void *, uint32_t, uint8_t *);
-    if (up_vertices && primitive == 5 && vertex_count == 4 &&
-        void_grief_quad_adjust(d, up_vertices, up_stride, expanded)) up_vertices = expanded;
     /* No shaders: the generated fixed-function pipeline. One shader: the
      * other half is generated inside d3d_shader_bind2. */
     if (!vs && !ps) {
@@ -1558,8 +1888,10 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
     for (int s = 0; s < 16; ++s) if (ps_samplers & (1u << s)) bind_texture(d, s, (GLuint)s);
     for (int s = 0; s < 4; ++s) if (vs_samplers & (1u << s)) bind_texture(d, 16 + s, (GLuint)(16 + s));
     if (depth_trace_remaining) depth_trace_draw(d, ps_samplers, vs_samplers, shader_tag(vs), shader_tag(ps));
-    /* UP data */
+    /* UP data. The ring is the same coherent, frame-fenced buffer as stream
+     * uploads, and this draw is submitted before ring_frame_end. */
     uint32_t up_bytes = 0;
+    uint32_t up_ring_at = UINT32_MAX;
     if (up_vertices) {
         uint32_t vertices = vertex_count;
         if (indexed && up_indices) {
@@ -1571,9 +1903,14 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
             vertices = max + 1;
         }
         up_bytes = vertices * up_stride;
-        if (!up_vbo) glGenBuffers(1, &up_vbo);
-        glBindBuffer(GL_ARRAY_BUFFER, up_vbo);
-        glBufferData(GL_ARRAY_BUFFER, up_bytes, up_vertices, GL_STREAM_DRAW);
+        uint8_t *dst = ring_alloc(up_bytes, &up_ring_at);
+        if (dst) memcpy(dst, up_vertices, up_bytes);
+        else {
+            up_ring_at = UINT32_MAX;
+            if (!up_vbo) glGenBuffers(1, &up_vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, up_vbo);
+            glBufferData(GL_ARRAY_BUFFER, up_bytes, up_vertices, GL_STREAM_DRAW);
+        }
     }
     uint32_t instances = (d->st.stream_freq[0] & 0x40000000u) ? (d->st.stream_freq[0] & 0x3FFFFFFFu) : 0;
     uint32_t first_vertex = 0, last_vertex = 0;
@@ -1600,7 +1937,7 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
             instanced ? 0 : first_vertex, instanced ? instances - 1u : last_vertex,
             &stream_lo[stream], &stream_bytes[stream])) { local_streams = 0; break; }
     }
-    if (getenv("VOID_FULL_UPLOAD")) local_streams = 0;
+    if (draw_debug() & DBG_FULL_UPLOAD) local_streams = 0;
     uint32_t sparse_bytes[16] = {0}, sparse_offsets[16] = {0};
     uint32_t sparse_count = local_streams && indexed ?
         draw_sparse_prepare(d, start_index, vertex_count, base_vertex, first_vertex, last_vertex,
@@ -1624,7 +1961,8 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
 
         }
     }
-    uint32_t want = 0;
+    uint32_t want = 0, const_bits = 0;
+    float const_v[16][4];
     if (!attr_cache_ready) {
         for (int i = 0; i < 16; ++i) attr_cache[i].buffer = FB_UNKNOWN;
         attr_cache_ready = 1;
@@ -1632,7 +1970,11 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
     for (int i = 0; i < attr_count; ++i) {
         const d3d_vertex_element *e = find_element(d, attr_usage[i], attr_index[i]);
         if (!e) {
-            if (attr_usage[i] == 10) glVertexAttrib4f((GLuint)i, 1, 1, 1, 1);
+            if (i < 16) {
+                const_bits |= 1u << i;
+                const_v[i][0] = const_v[i][1] = const_v[i][2] = attr_usage[i] == 10 ? 1.f : 0.f;
+                const_v[i][3] = 1.f;
+            } else if (attr_usage[i] == 10) glVertexAttrib4f((GLuint)i, 1, 1, 1, 1);
             else glVertexAttrib4f((GLuint)i, 0, 0, 0, 1);
             continue;
         }
@@ -1641,12 +1983,24 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
         GLsizei stride;
         GLuint buffer;
         if (up_vertices && e->stream == 0) {
-            buffer = up_vbo;
-            offset = e->offset;
+            if (up_ring_at != UINT32_MAX) {
+                buffer = ring_buffer;
+                offset = (uintptr_t)up_ring_at + e->offset;
+            } else {
+                buffer = up_vbo;
+                offset = e->offset;
+            }
             stride = (GLsizei)up_stride;
         } else {
             d3d_buffer *b = (d3d_buffer *)d->st.streams[e->stream];
-            if (!b) { glVertexAttrib4f((GLuint)i, 0, 0, 0, 1); continue; }
+            if (!b) {
+                if (i < 16) {
+                    const_bits |= 1u << i;
+                    const_v[i][0] = const_v[i][1] = const_v[i][2] = 0.f;
+                    const_v[i][3] = 1.f;
+                } else glVertexAttrib4f((GLuint)i, 0, 0, 0, 1);
+                continue;
+            }
             int instanced = instances && (d->st.stream_freq[e->stream] & 0x80000000u);
             if (local_streams && (b->dirty_pages || (sparse_count && !instanced))) {
                 if (stream_ring[e->stream] != UINT32_MAX) {
@@ -1655,7 +2009,7 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
                     buffer = stream_vbos[e->stream]; offset = e->offset;
                 }
             } else {
-                if (getenv("VOID_FULL_UPLOAD")) d3d_buffer_flush(b);
+                if (draw_debug() & DBG_FULL_UPLOAD) d3d_buffer_flush(b);
                 else buffer_flush_vertices(b, (uint64_t)d->st.stream_offset[e->stream] + e->offset,
                     d->st.stream_stride[e->stream], attr_bytes[e->type],
                     instanced ? 0 : first_vertex, instanced ? instances - 1u : last_vertex,
@@ -1680,11 +2034,16 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
     for (int i = 0; i < 16; ++i) {
         uint32_t bit = 1u << i;
         if ((want & bit) && !(enabled_attribs & bit)) glEnableVertexAttribArray((GLuint)i);
-        if (!(want & bit) && (enabled_attribs & bit)) glDisableVertexAttribArray((GLuint)i);
+        if (!(want & bit) && (enabled_attribs & bit)) {
+            glDisableVertexAttribArray((GLuint)i);
+            const_attr_valid &= ~bit;   /* the generic value is current again, and may be stale */
+        }
     }
     enabled_attribs = want;
+    for (int i = 0; i < 16; ++i) if (const_bits & (1u << i))
+        attrib_const((GLuint)i, const_v[i][0], const_v[i][1], const_v[i][2], const_v[i][3]);
     GLuint trace_query = 0;
-    if (tracing(d)) {
+    if (tracing(d) && !batch_replaying) {
         /* The first vertex as the draw reads it, and the transform constants. */
         const d3d_vertex_element *pe = find_element(d, 0, 0);
         uint32_t index = start_vertex;
@@ -1733,9 +2092,9 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
             d->st.rs[27], d->st.rs[19], d->st.rs[20], d->st.rs[7], d->st.rs[14], d->st.rs[23], d->st.rs[22], d->st.rs[168],
             d->st.viewport[0], d->st.viewport[1], d->st.viewport[2], d->st.viewport[3], tex);
     }
-    if (tracing(d)) {
+    if (tracing(d) && !batch_replaying) {
         static int textures_traced;
-        if (getenv("VOID_TRACE_TEXTURES") && textures_traced < 24) {
+        if ((draw_debug() & DBG_TRACE_TEXTURES) && textures_traced < 24) {
             d3d_texture *tt = (d3d_texture *)d->st.textures[0];
             if (tt && tt->rtype == D3DRTYPE_TEXTURE &&
                 ((tt->width == 1024 && tt->height == 1024) || tt->fmt->block_bytes)) {
@@ -1796,11 +2155,11 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
         if (ar >= 0) glGetUniformfv((GLuint)program, ar, &arv);
         void_log("[trace]   alpha test rs %u func %u ref %u; program vpAlphaFunc %d vpAlphaRef %g", d->st.rs[15], d->st.rs[25],
             d->st.rs[24], afv, arv);
-        if (getenv("VOID_DEBUG_NOALPHA") && af >= 0) glUniform1i(af, 8);
+        if ((draw_debug() & DBG_NOALPHA) && af >= 0) glUniform1i(af, 8);
         raster_state_valid = 0;   /* Tracing can override the D3D raster state. */
-        if (getenv("VOID_DEBUG_NODEPTH")) glDisable(GL_DEPTH_TEST);
-        if (getenv("VOID_DEBUG_NOCULL")) glDisable(GL_CULL_FACE);
-        if (getenv("VOID_TRACE_DIFF")) {
+        if (draw_debug() & DBG_NODEPTH) glDisable(GL_DEPTH_TEST);
+        if (draw_debug() & DBG_NOCULL) glDisable(GL_CULL_FACE);
+        if ((draw_debug() & DBG_TRACE_DIFF) && !batch_replaying) {
             free(trace_before);
             trace_before = NULL;
             if (!trace_read_rt0(d, &trace_before, &trace_before_w, &trace_before_h)) { free(trace_before); trace_before = NULL; }
@@ -1890,6 +2249,7 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
         if (instances) glDrawArraysInstanced(mode, draw_start, (GLsizei)vertex_count, (GLsizei)instances);
         else glDrawArrays(mode, draw_start, (GLsizei)vertex_count);
     }
+    __atomic_fetch_add(&gl_draw_calls, 1, __ATOMIC_RELAXED);
     /* GL errors stay set until read: present checks once per frame, a traced
      * draw at once (a per-draw glGetError is a driver entry ~430 times a frame). */
     GLenum e = trace_query ? glGetError() : GL_NO_ERROR;
@@ -1935,9 +2295,19 @@ int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32
 }
 
 /* ---------------------------------------------------------------- clear */
+/* Unbind a context that this call had to attach, except on the presenting
+ * thread: its draws follow and would bind it again at once, and every
+ * eglMakeCurrent is a synchronous GPU flush (present hands the window over). */
+static void release_attached(int context)
+{
+    if (context == 2 && !worker_window) d3d_gl_release_current();
+}
+
 void d3d_gl_clear(d3d_device *d, uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil)
 {
-    if (!d3d_gl_make_current()) return;
+    d3d_batch_flush(d);
+    int context = d3d_gl_make_current();
+    if (!context) return;
     raster_state_valid = 0;
     d3d_gl_bind_targets(d);
     if (tracing(d)) {
@@ -1954,7 +2324,7 @@ void d3d_gl_clear(d3d_device *d, uint32_t count, uint32_t rects, uint32_t flags,
     }
     if ((flags & 2u) && d->ds) { mask |= GL_DEPTH_BUFFER_BIT; glDepthMask(GL_TRUE); glClearDepthf(z); }
     if ((flags & 4u) && d->ds && d->ds->fmt && d->ds->fmt->stencil) { mask |= GL_STENCIL_BUFFER_BIT; glStencilMask(0xFF); glClearStencil((GLint)stencil); }
-    if (!mask) { d3d_gl_release_current(); return; }
+    if (!mask) { release_attached(context); return; }
     /* The cleared area is the viewport, narrowed by the scissor and rects. */
     int vx = (int)d->st.viewport[0], vy = (int)d->st.viewport[1];
     int vx2 = vx + (int)d->st.viewport[2], vy2 = vy + (int)d->st.viewport[3];
@@ -1986,13 +2356,15 @@ void d3d_gl_clear(d3d_device *d, uint32_t count, uint32_t rects, uint32_t flags,
         }
     }
     glDisable(GL_SCISSOR_TEST);
-    d3d_gl_release_current();
+    release_attached(context);
 }
 
 /* -------------------------------------------------------- blits and reads */
 void d3d_gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, const uint32_t *dr, uint32_t filter)
 {
-    if (!d3d_gl_make_current()) return;
+    d3d_batch_flush(g_d3d_device);
+    int context = d3d_gl_make_current();
+    if (!context) return;
     raster_state_valid = 0;
     if (g_d3d_device && tracing(g_d3d_device)) {
         GLboolean cm[4];
@@ -2030,7 +2402,7 @@ void d3d_gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, const u
     src = source; dst = target;
     if (slot >= 0) {
         d3d_gl_bind_targets(dev);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        d3d_gl_bind_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
         if (slot < 4) {
             GLenum bufs[4] = { GL_NONE, GL_NONE, GL_NONE, GL_NONE };
             bufs[slot] = GL_COLOR_ATTACHMENT0 + (GLenum)slot;
@@ -2038,10 +2410,10 @@ void d3d_gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, const u
             fb_buf_count = -1;
         }
     } else {
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
+        d3d_gl_bind_framebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
         attach(GL_DRAW_FRAMEBUFFER, depth ? depth_attachment(dst) : GL_COLOR_ATTACHMENT0, dst);
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+    d3d_gl_bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
     attach(GL_READ_FRAMEBUFFER, attachment, src);
     glDisable(GL_SCISSOR_TEST);
     /* StretchRect ignores the write masks; some GL drivers apply them to
@@ -2063,22 +2435,23 @@ void d3d_gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, const u
         void_log("[trace]   blit read fb %04X buffer %04X, draw fb %04X buffer %04X", rs, rb, ds, db);
         trace_dump(g_d3d_device, dst, "blit result");
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, fbo);
     if (g_d3d_device) g_d3d_device->fbo_dirty = 1;
-    d3d_gl_release_current();
+    release_attached(context);
 }
 
 /* Logical RGBA of rect (x0, y0, x1, y1) of a GPU surface: storage rows are
  * D3D rows, so the rect reads unchanged. Returns 0 if GL cannot read it. */
 int d3d_gl_read_rgba(d3d_surface *s, const uint32_t *r, float *out)
 {
+    d3d_batch_flush(g_d3d_device);
     if (!s->fmt || s->fmt->depth || !s->fmt->internal) return 0;
     int context = d3d_gl_make_current();
     if (!context) return 0;
     d3d_surface *shown = g_d3d_device ? ui_surface(g_d3d_device, s) : s;
     if (shown != s) ui_copy(shown, s);
     if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+    d3d_gl_bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
     attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, s);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     GLsizei w = (GLsizei)(r[2] - r[0]), h = (GLsizei)(r[3] - r[1]);
@@ -2096,7 +2469,7 @@ int d3d_gl_read_rgba(d3d_surface *s, const uint32_t *r, float *out)
         }
         ok = glGetError() == GL_NO_ERROR;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, fbo);
     if (g_d3d_device) g_d3d_device->fbo_dirty = 1;
     if (context == 2) d3d_gl_release_current();
     if (!ok) return 0;
@@ -2128,6 +2501,7 @@ void d3d_gl_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pitch)
 
 void d3d_gl_fill(d3d_surface *dst, const uint32_t *r, uint32_t color)
 {
+    d3d_batch_flush(g_d3d_device);
     raster_state_valid = 0;
     uint32_t scaled[4];
     d3d_surface *target = g_d3d_device ? ui_surface(g_d3d_device, dst) : dst;
@@ -2137,7 +2511,7 @@ void d3d_gl_fill(d3d_surface *dst, const uint32_t *r, uint32_t color)
         r = scaled; dst = target;
     }
     if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
-    glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, draw_fbo);
     attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst);
     glEnable(GL_SCISSOR_TEST);
     glScissor((GLint)r[0], (GLint)r[1], (GLsizei)(r[2] - r[0]), (GLsizei)(r[3] - r[1]));
@@ -2145,21 +2519,22 @@ void d3d_gl_fill(d3d_surface *dst, const uint32_t *r, uint32_t color)
     glClearColor(((color >> 16) & 255) / 255.0f, ((color >> 8) & 255) / 255.0f, (color & 255) / 255.0f, (color >> 24) / 255.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glDisable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, fbo);
     if (g_d3d_device) g_d3d_device->fbo_dirty = 1;
 }
 
 /* --------------------------------------------------------------- present */
 void d3d_gl_dump_frame(d3d_device *dev, const char *path)
 {
+    d3d_batch_flush(dev);
     d3d_surface *bb = dev->backbuffer;
     uint32_t w = bb->width, h = bb->height;
     uint8_t *px = (uint8_t *)malloc((size_t)w * h * 4);
     if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+    d3d_gl_bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
     attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
     glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, fbo);
     dev->fbo_dirty = 1;
     FILE *f = fopen(path, "wb");
     if (f) {
@@ -2196,17 +2571,25 @@ void d3d_request_frame_dump(void) { dump_requested = 1; }
 void d3d_gl_device_destroy(void)
 {
     int context = d3d_gl_make_current();
+    d3d_batch_flush(g_d3d_device);
+    free(batch_verts);
+    batch_verts = NULL;
+    batch_cap = 0;
+    __atomic_store_n(&batch_quads, 0, __ATOMIC_RELAXED);
     frame_deadline_ns = 0;
     raster_state_valid = 0;
     ui_active = 0;
     ui_owner = NULL; ui_backbuffer = ui_depth_source = NULL;
     ui_release(&ui_color); ui_release(&ui_depth);
-    glUseProgram(0);
+    d3d_gl_use_program(0);
     d3d_shader_reset();
+    /* Other contexts must not keep a deleted program id in the use-program cache. */
+    for (unsigned i = 0; i < gl_state_count; ++i)
+        if (!gl_state || gl_states + i != gl_state) gl_states[i].program = FB_UNKNOWN;
     d3d_ff_reset();
     void d3d_present_reset(void);
     d3d_present_reset();
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, 0);
     if (fbo) glDeleteFramebuffers(1, &fbo);
     if (read_fbo) glDeleteFramebuffers(1, &read_fbo);
     if (draw_fbo) glDeleteFramebuffers(1, &draw_fbo);
@@ -2246,13 +2629,14 @@ void d3d_gl_device_destroy(void)
     memset(attr_cache, 0, sizeof attr_cache);
     attr_cache_ready = 0;
     enabled_attribs = 0;
+    const_attr_valid = 0;
     elem_buffer = FB_UNKNOWN;
     trace_rt = NULL;
     free(trace_before);
     trace_before = NULL;
     trace_before_w = trace_before_h = trace_seq = 0;
     dump_requested = 0;
-    draw_calls = swap_ns = 0;
+    draw_calls = gl_draw_calls = quads_merged = swap_ns = 0;
     vb_upload_calls = vb_upload_bytes = vb_upload_frame_bytes = vb_upload_peak_bytes = vb_sparse_calls = vb_sparse_saved = 0;
     depth_trace_remaining = 0;
     __atomic_store_n(&depth_trace_requested, 0u, __ATOMIC_RELAXED);
@@ -2296,6 +2680,7 @@ void d3d_gl_present(d3d_device *dev)
 {
     worker_window = 1;
     if (!d3d_gl_make_current()) return;
+    d3d_batch_flush(dev);
     trace_read_base = void_perf_calls(VOID_PERF_FILE_READ);
     ring_frame_end();
     GLenum error = glGetError();
@@ -2308,7 +2693,7 @@ void d3d_gl_present(d3d_device *dev)
     if (vb_upload_frame_bytes > vb_upload_peak_bytes) vb_upload_peak_bytes = vb_upload_frame_bytes;
     vb_upload_frame_bytes = 0;
     static struct timespec fps_start, cpu_start;
-    static uint64_t wait_start, draws_start, swap_start_ns;
+    static uint64_t wait_start, draws_start, gl_draws_start, merged_start, swap_start_ns;
     static uint32_t fps_frame;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -2322,9 +2707,11 @@ void d3d_gl_present(d3d_device *dev)
         uint32_t frames = dev->frame - fps_frame;
         if (fps_start.tv_sec && frames)
             void_log("[gl] frame %u: %.1f fps; per frame %.1f ms wall, %.1f ms cpu, %.1f ms machine wait, %.0f draws, "
+                "%.0f gl draws, %.0f quads merged, "
                 "%.1f ms swap; compact VB %.1f KiB/frame, %.1f calls/frame, %.1f KiB peak; sparse %llu draws %.1f MiB/frame saved",
                 dev->frame, frames / dt, 1000.0 * dt / frames, 1000.0 * dcpu / frames,
                 (double)(wait - wait_start) / 1e6 / frames, (double)(draw_calls - draws_start) / frames,
+                (double)(gl_draw_calls - gl_draws_start) / frames, (double)(quads_merged - merged_start) / frames,
                 (double)(swap_ns - swap_start_ns) / 1e6 / frames,
                 (double)vb_upload_bytes / 1024.0 / frames, (double)vb_upload_calls / frames,
                 (double)vb_upload_peak_bytes / 1024.0,
@@ -2332,6 +2719,8 @@ void d3d_gl_present(d3d_device *dev)
         if (fps_start.tv_sec && frames) void_thunk_stats(frames);
         vb_upload_calls = vb_upload_bytes = vb_upload_peak_bytes = vb_sparse_calls = vb_sparse_saved = 0;
         draws_start = draw_calls;
+        gl_draws_start = gl_draw_calls;
+        merged_start = quads_merged;
         swap_start_ns = swap_ns;
         fps_start = now;
         cpu_start = cpu;
@@ -2367,9 +2756,9 @@ void d3d_gl_present(d3d_device *dev)
         eglQuerySurface(egl_display, egl_surface, EGL_HEIGHT, &sh);
         d3d_surface *bb = ui_surface(dev, dev->backbuffer);
         if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        d3d_gl_bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
         attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        d3d_gl_bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearColor(0, 0, 0, 1);
@@ -2393,6 +2782,7 @@ void d3d_gl_present(d3d_device *dev)
         void_grief_menu_render(sw, sh, dw, dh, dx, dy);
         attr_cache_ready = 0;
         enabled_attribs = 0;
+        const_attr_valid = 0;
         fb_buf_count = -1;
         elem_buffer = FB_UNKNOWN;
         active_unit = -1;
@@ -2411,7 +2801,7 @@ void d3d_gl_present(d3d_device *dev)
         clock_gettime(CLOCK_MONOTONIC, &swap_end);
         swap_ns += (uint64_t)(swap_end.tv_sec - swap_start.tv_sec) * 1000000000ull + (uint64_t)swap_end.tv_nsec -
                    (uint64_t)swap_start.tv_nsec;
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, fbo);
         dev->fbo_dirty = 1;
     } else {
         glFlush();
@@ -2422,5 +2812,232 @@ void d3d_gl_present(d3d_device *dev)
     raster_state_valid = 0;
     void_android_frame_presented();
     void_perf_frame_end(dev->frame);
+    /* dev->frame counts completed presents; the increment is after this call. */
+    void_d3d_callers_log_objects_once(dev->frame);
     d3d_gl_release_current();
+}
+
+/* gsr color target. The texture is shared across EGL contexts; the FBO is not.
+ * Boot creates the texture only. The FBO is created on the first drawing
+ * context (migrate != 0). A name created on the boot context cannot be
+ * deleted from the draw context, so it is never created there. */
+static GLuint gsr_color_tex, gsr_color_fbo;
+static int gsr_color_w, gsr_color_h, gsr_booted;
+static EGLContext gsr_color_ctx = EGL_NO_CONTEXT;
+
+static void gsr_color_tex_make(int w, int h)
+{
+    if (gsr_color_tex) return;
+    glGenTextures(1, &gsr_color_tex);
+    glBindTexture(GL_TEXTURE_2D, gsr_color_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    gsr_color_w = w;
+    gsr_color_h = h;
+}
+
+static void gsr_color_fbo_make(void)
+{
+    glGenFramebuffers(1, &gsr_color_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, gsr_color_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gsr_color_tex, 0);
+    GLenum draw = GL_COLOR_ATTACHMENT0;
+    glDrawBuffers(1, &draw);
+    gsr_color_ctx = eglGetCurrentContext();
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        void_log("[gsr] color FBO incomplete");
+}
+
+int d3d_gl_gsr_boot(int w, int h)
+{
+    if (w <= 0) w = 800;
+    if (h <= 0) h = 600;
+    if (!d3d_gl_init()) return 0;
+    if (!d3d_gl_make_current()) {
+        d3d_gl_release_current();
+        return 0;
+    }
+    gsr_color_tex_make(w, h);
+    gsr_booted = 1;
+    gsr_color_fbo = 0;
+    gsr_color_ctx = EGL_NO_CONTEXT;
+    gsr_set_backbuffer(0, gsr_color_w, gsr_color_h);
+    void_log("[gsr] backbuffer %dx%d", gsr_color_w, gsr_color_h);
+    /* d3d_gl_init left egl_context current on the window. Legacy releases that
+     * hold from D3DXCreateEffect so the present thread can bind the window. */
+    d3d_gl_release_current();
+    return 1;
+}
+
+int d3d_gl_gsr_sync(GLuint *fbo, int *w, int *h, int migrate)
+{
+    if (!gsr_booted) {
+        if (fbo) *fbo = 0;
+        if (w) *w = 0;
+        if (h) *h = 0;
+        return 0;
+    }
+    if (!d3d_gl_make_current()) return -1;
+    if (!gsr_color_tex)
+        gsr_color_tex_make(gsr_color_w > 0 ? gsr_color_w : 800, gsr_color_h > 0 ? gsr_color_h : 600);
+    EGLContext cur = eglGetCurrentContext();
+    if (gsr_color_fbo && gsr_color_ctx == cur) {
+        /* This context already owns the color FBO. */
+    } else if (migrate) {
+        /* The old name belongs to another context. Deleting it here would
+         * delete a different object. */
+        gsr_color_fbo = 0;
+        gsr_color_fbo_make();
+    } else {
+        if (fbo) *fbo = 0;
+        if (w) *w = gsr_color_w;
+        if (h) *h = gsr_color_h;
+        return 0;
+    }
+    if (fbo) *fbo = gsr_color_fbo;
+    if (w) *w = gsr_color_w;
+    if (h) *h = gsr_color_h;
+    return 0;
+}
+
+/* Same cadence and line shape as d3d_gl_present. Draws come from gsr, because
+ * native draws do not increment draw_calls. cpu is this thread, not the process.
+ * grief_audio.c provides the strong counter. A host TU that includes this file
+ * without that engine leaves the weak symbol null. */
+extern uint32_t grief_audio_trap_total(void) __attribute__((weak));
+
+static void gsr_log_frame(uint32_t frame)
+{
+    static struct timespec wall0, cpu0;
+    static uint64_t wait0, draws0, gl0, swap0;
+    static uint32_t frame0;
+    static int primed;
+    struct timespec wall, cpu;
+    clock_gettime(CLOCK_MONOTONIC, &wall);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
+    const gsr_stats *st = gsr_frame_stats();
+    if (!primed) {
+        wall0 = wall;
+        cpu0 = cpu;
+        wait0 = void_lock_wait_ns();
+        draws0 = st->draws;
+        gl0 = st->gl_draws;
+        swap0 = swap_ns;
+        frame0 = frame;
+        primed = 1;
+        return;
+    }
+    uint32_t frames = frame - frame0;
+    if (!frames || (frames < 600 && wall.tv_sec - wall0.tv_sec < 5)) return;
+    double dt = (double)(wall.tv_sec - wall0.tv_sec) + (double)(wall.tv_nsec - wall0.tv_nsec) / 1e9;
+    if (!(dt > 0.0)) return;
+    double dcpu = (double)(cpu.tv_sec - cpu0.tv_sec) + (double)(cpu.tv_nsec - cpu0.tv_nsec) / 1e9;
+    uint64_t wait = void_lock_wait_ns();
+    double draws = (double)(st->draws - draws0) / frames;
+    double gls = (double)(st->gl_draws - gl0) / frames;
+    double merged = draws > gls ? draws - gls : 0.0;
+    uint32_t audio_traps = grief_audio_trap_total ? grief_audio_trap_total() : 0u;
+    void_log("[gl] frame %u: %.1f fps; per frame %.1f ms wall, %.1f ms cpu, %.1f ms machine wait, %.0f draws, "
+        "%.0f gl draws, %.0f quads merged, "
+        "%.1f ms swap; compact VB 0.0 KiB/frame, 0.0 calls/frame, 0.0 KiB peak; sparse 0 draws 0.0 MiB/frame saved; "
+        "audio traps %u",
+        frame, frames / dt, 1000.0 * dt / frames, 1000.0 * dcpu / frames,
+        (double)(wait - wait0) / 1e6 / frames, draws, gls, merged,
+        (double)(swap_ns - swap0) / 1e6 / frames, audio_traps);
+    wall0 = wall;
+    cpu0 = cpu;
+    wait0 = wait;
+    draws0 = st->draws;
+    gl0 = st->gl_draws;
+    swap0 = swap_ns;
+    frame0 = frame;
+}
+
+void d3d_gl_gsr_present(uint32_t frame)
+{
+    worker_window = 1;
+    if (!d3d_gl_gsr_sync(NULL, NULL, NULL, 0) && eglGetCurrentContext() == EGL_NO_CONTEXT) return;
+    if (eglGetCurrentContext() == EGL_NO_CONTEXT) return;
+    d3d_gl_frame_pace();
+    /* The color read and the window blit both sample gsr_color_tex. A batch
+     * still queued for the back buffer would miss both. */
+    gsr_flush();
+    gsr_release_gl_state();
+    static d3d_surface bb;
+    memset(&bb, 0, sizeof bb);
+    bb.gl = gsr_color_tex;
+    bb.width = (uint32_t)gsr_color_w;
+    bb.height = (uint32_t)gsr_color_h;
+    if (window_mode) follow_window();
+    if (window_mode && egl_surface != EGL_NO_SURFACE) {
+        EGLint sw = 0, sh = 0;
+        eglQuerySurface(egl_display, egl_surface, EGL_WIDTH, &sw);
+        eglQuerySurface(egl_display, egl_surface, EGL_HEIGHT, &sh);
+        if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
+        d3d_gl_bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, &bb);
+        d3d_gl_bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        int wide = void_grief_present_wide();
+        void void_grief_victory_release(void);
+        if (void_grief_widescreen_state(NULL) < 2) void_grief_victory_release();
+        int source_w = wide ? gsr_color_w : (gsr_color_w < 800 ? gsr_color_w : 800);
+        float scale = fminf((float)sw / (float)source_w, (float)sh / (float)gsr_color_h);
+        int dw = (int)((float)source_w * scale);
+        int dh = (int)((float)gsr_color_h * scale);
+        int dx = (sw - dw) / 2, dy = (sh - dh) / 2;
+        int void_grief_config_aa(void);
+        int filter = void_grief_config_aa();
+        if (!d3d_present_filtered(&bb, source_w, sw, sh, dx, dy, dw, dh, filter))
+            glBlitFramebuffer(0, 0, source_w, gsr_color_h, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        d3d_present_widescreen(sw, sh, dx, dy, dw, dh);
+        void void_grief_menu_render(int sw, int sh, int dw, int dh, int dx, int dy);
+        void_grief_menu_render(sw, sh, dw, dh, dx, dy);
+        attr_cache_ready = 0;
+        enabled_attribs = 0;
+        const_attr_valid = 0;
+        fb_buf_count = -1;
+        elem_buffer = FB_UNKNOWN;
+        active_unit = -1;
+        unit_tex[0] = unit_sampler[0] = FB_UNKNOWN;
+        unit_target[0] = 0;
+        d3d_shader_forget_current();
+        raster_state_valid = 0;
+        struct timespec swap_start, swap_end;
+        clock_gettime(CLOCK_MONOTONIC, &swap_start);
+        if (!eglSwapBuffers(egl_display, egl_surface)) {
+            static int warned;
+            if (warned++ < 8) void_log("[gl] eglSwapBuffers failed %04X on thread %u", eglGetError(), void_thread_id());
+        }
+        clock_gettime(CLOCK_MONOTONIC, &swap_end);
+        swap_ns += (uint64_t)(swap_end.tv_sec - swap_start.tv_sec) * 1000000000ull +
+            (uint64_t)swap_end.tv_nsec - (uint64_t)swap_start.tv_nsec;
+        if (gsr_color_fbo) d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, gsr_color_fbo);
+    } else {
+        glFlush();
+    }
+    raster_state_valid = 0;
+    void_android_frame_presented();
+    void_perf_frame_end(frame);
+    /* frame is 1-based (the caller passes completed+1 before it increments). */
+    void_d3d_callers_log_objects_once(frame);
+    gsr_log_frame(frame);
+    gsr_end_frame();
+    d3d_gl_release_current();
+}
+
+int d3d_gl_gsr_begin(void)
+{
+    return d3d_gl_make_current();
+}
+
+void d3d_gl_gsr_end(int how)
+{
+    if (how == 2 && !worker_window) d3d_gl_release_current();
 }

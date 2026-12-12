@@ -8,6 +8,8 @@ const char *void_data_dir(void) { return "/data/local/tmp/grief-qa-unused"; }
 int void_vm_readable(uint32_t address, uint32_t size) { (void)address; (void)size; return 0; }
 void void_dsound_master_volume(int volume) { (void)volume; }
 void void_log(const char *format, ...) { (void)format; }
+/* grief_config.c asks the ANSI code page. The QA cases here do not. */
+uint32_t void_ansi_codepage(void) { return 1251; }
 
 int main(void)
 {

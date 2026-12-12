@@ -324,7 +324,23 @@ void d3d_gl_release_current(void);
 void d3d_gl_device_destroy(void);
 void d3d_gl_present(d3d_device *dev);
 void d3d_gl_frame_pace(void);
+/* COM-free entry for the gsr path. Legacy present still calls d3d_gl_present. */
+int d3d_gl_gsr_boot(int w, int h);
+void d3d_gl_gsr_present(uint32_t frame);
+/* 0 if the color FBO is current, -1 if no context. migrate moves the FBO
+ * onto this thread's context once (the boot clear may have pinned another). */
+int d3d_gl_gsr_sync(GLuint *fbo, int *w, int *h, int migrate);
+/* Same attach rule as d3d_gl_make_current. end releases only a context this
+ * call attached (return 2) on a thread that does not own the window. */
+int d3d_gl_gsr_begin(void);
+void d3d_gl_gsr_end(int how);
 void d3d_gl_bind_targets(d3d_device *dev);
+/* One current-program / framebuffer tracker for every GL call site. Both are
+ * per EGL context (saved with the rest of the context mirror). */
+void d3d_gl_use_program(GLuint program);
+void d3d_gl_bind_framebuffer(GLenum target, GLuint framebuffer);
+/* Submit a pending sprite-quad batch. Safe on an empty batch. */
+void d3d_batch_flush(d3d_device *dev);
 void d3d_gl_forget_texture(GLuint tex);
 void d3d_gl_forget_buffer(GLuint buffer);
 void d3d_gl_upload_unit(void);
@@ -370,5 +386,13 @@ void void_com_dxt5_report(void);
 int d3d_ff_bind(d3d_device *dev, int *attr_count, int *usage, int *index, uint32_t *stage_mask);
 void d3d_ff_reset(void);
 void d3d_ff_forget_program(GLuint program);
+/* Fixed-function uniform caches are per program and per EGL context. */
+void d3d_ff_invalidate_uniforms(void);
+
+/* d3d_census.c. Draw hook is a no-op unless VOID_D3D_CENSUS=1. */
+void d3d_census_draw(d3d_device *dev, uint32_t primitive, uint32_t vertex_count, int indexed,
+    const void *up_vertices, uint32_t up_stride);
+/* Effect BeginPass registers the pass that owns a pixel shader. */
+void d3d_census_set_note(void (*fn)(void *ps, void *vs, const char *tech, const char *pass));
 
 #endif

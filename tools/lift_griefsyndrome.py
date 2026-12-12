@@ -7,6 +7,8 @@ import re
 import sys
 
 from lift_game import ROOT, collect_functions, emit_dispatch, emit_functions
+from gsr_hooks import DIRECT_HOOKS, VCALL_HOOKS
+from audio_vcalls import AUDIO_VCALL_HOOKS
 from tools.pe.pe_analyze import analyze_pe, build_iat_map
 from tools.disasm.disasm32 import Disassembler
 
@@ -85,12 +87,22 @@ def main():
     info, imports, decoder, functions, rejected = collect_functions(
         jp_path, catalog, label="griefsyndrome", max_entries=100000,
         compact=True, jump_tables=tables)
+    direct_hooks = {0x52E270: ("void_grief_compile_buffer", 3),
+                    0x52C260: ("grief_read_closure", 5),
+                    0x5D21E0: ("void_grief_ov_open_callbacks", 2),
+                    0x5D4000: ("void_grief_ov_info", 3),
+                    0x5D4040: ("void_grief_ov_read", 1),
+                    0x5D3E10: ("void_grief_ov_time_seek", 5),
+                    0x5D3F10: ("void_grief_ov_time_tell", 2),
+                    0x5D20E0: ("void_grief_ov_clear", 4)}
+    direct_hooks.update(DIRECT_HOOKS)
     emitted = emit_functions(output, imports, decoder, functions,
                              label="griefsyndrome",
-                             direct_hooks={0x52E270: ("void_grief_compile_buffer", 3),
-                                           0x52C260: ("grief_read_closure", 5)},
+                             direct_hooks=direct_hooks,
                              callsite_hooks={0x4B98C4: (0x4ACB80, "void_grief_lan_zlib_hook"),
-                                             0x42E77B: (0x52BC90, "void_grief_lan_squirrel_hook")})
+                                             0x42E77B: (0x52BC90, "void_grief_lan_squirrel_hook")},
+                             vcall_hooks={**{site: name for site, (name, _what, _caller) in VCALL_HOOKS.items()},
+                                          **AUDIO_VCALL_HOOKS})
     emit_dispatch(output / "recomp_dispatch.c", functions,
                   ["recomp_funcs.h"])
     traps = set()

@@ -640,7 +640,10 @@ uint32_t void_heap_alloc(uint32_t handle, uint32_t size, int zero)
     heap_t *h = heap_find(handle);
     if (!h || size > 0x7FF00000u) return 0;
     uint8_t *p = (uint8_t *)(zero ? mspace_calloc(h->space, 1, (size_t)size + 8) : mspace_malloc(h->space, (size_t)size + 8));
-    if (!p) return 0;
+    if (!p) {
+        if (size >= 1024u * 1024u) void_log("[void] heap alloc failed %u", size);
+        return 0;
+    }
     uint32_t block = GVA(p) + 8;
     MEM32(block - 8) = size;
     MEM32(block - 4) = BLOCK_MAGIC ^ handle;

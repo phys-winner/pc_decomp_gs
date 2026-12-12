@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 from android_tools import CLANG
@@ -32,25 +33,17 @@ GENERATED_FLAGS = COMMON + [
     "-O2", "-w", "-DRECOMP_GENERATED_CODE", "-Iapp/native/runtime",
     "-DRECOMP_LOCAL_REGS", "-DRECOMP_PLAIN_MEMORY",
     "-DRECOMP_GUEST_STATE_SEPARATE", "-mllvm", "-basic-aa-separate-storage",
-    "-DRECOMP_GUEST_PROVENANCE", "-DRECOMP_CALL_DIAG",
+    "-DRECOMP_GUEST_PROVENANCE",
+    # -DRECOMP_CALL_DIAG (caller VA + icall ring at every lifted call) is for crash hunts only.
 ]
 HOST_FLAGS = COMMON + [
     "-O2", "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable",
-    "-DRECOMP_TRACE", "-DHOMM5_LEGACY_UI", "-Iapp/native/runtime", "-Iapp/native/host",
+    "-DRECOMP_TRACE", "-DHOMM5_LEGACY_UI", "-DGSR_NO_LEGACY",
+    "-Iapp/native/runtime", "-Iapp/native/host",
 ]
-MOJO_DIR = "reference/mojoshader"
-MOJO_SOURCES = [
-    "mojoshader.c", "mojoshader_common.c", "mojoshader_assembler.c",
-    "mojoshader_preprocessor.c", "mojoshader_lexer.c", "mojoshader_effects.c",
-    "profiles/mojoshader_profile_common.c", "profiles/mojoshader_profile_glsl.c",
-    "profiles/mojoshader_profile_d3d.c", "profiles/mojoshader_profile_bytecode.c",
-]
-MOJO_FLAGS = COMMON + [
-    "-O2", "-w", "-DMOJOSHADER_EFFECT_SUPPORT", "-DMOJOSHADER_FLIP_RENDERTARGET", "-DMOJOSHADER_DEPTH_CLIPPING",
-    "-DSUPPORT_PROFILE_HLSL=0", "-DSUPPORT_PROFILE_ARB1=0", "-DSUPPORT_PROFILE_ARB1_NV=0",
-    "-DSUPPORT_PROFILE_METAL=0", "-DSUPPORT_PROFILE_SPIRV=0", "-DSUPPORT_PROFILE_GLSPIRV=0",
-    "-DSUPPORT_PROFILE_GLSL120=0", "-I" + MOJO_DIR, "-Iapp/native/runtime",
-]
+# Legacy COM device/resource/shader/ff TUs and the MojoShader .c sources are
+# deleted. mojoshader.h stays: d3d9_internal.h includes it, and the header hash
+# below still walks reference/mojoshader/*.h.
 
 
 def sha_file(path):
@@ -75,15 +68,12 @@ def generated_sources():
 
 def host_sources(shared):
     flags = HOST_FLAGS + (["-DVOID_ANDROID_APP"] if shared else [])
-    return [(path, flags) for path in sorted((ROOT / "app/native/host").glob("*.c"))]
-
-
-def mojo_sources():
-    return [(ROOT / MOJO_DIR / name, MOJO_FLAGS) for name in MOJO_SOURCES]
+    paths = sorted((ROOT / "app/native/host").glob("*.c"))
+    return [(path, flags) for path in paths]
 
 
 def main():
-    global TARGET, COMMON, GENERATED_FLAGS, HOST_FLAGS, MOJO_FLAGS
+    global TARGET, COMMON, GENERATED_FLAGS, HOST_FLAGS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--host-only", action="store_true")
@@ -94,20 +84,21 @@ def main():
         parser.error("--jobs must be in 1..32")
     if not CLANG.is_file():
         raise ValueError(f"Pinned NDK clang is missing: {CLANG}")
+    subprocess.run([sys.executable, "-X", "utf8", "-B", str(ROOT / "tools/gen_gsr_shaders.py")], cwd=ROOT, check=True)
     script_include = ROOT / "generated/port_scripts.inc"
     script_include.write_text("\n".join(
         f"static const char {p.stem}_script[] = " + json.dumps(p.read_text(encoding="utf-8"), ensure_ascii=True) + ";"
         for p in sorted((ROOT / "app/native/scripts").glob("*.nut"))) + "\n", encoding="utf-8")
     TARGET = ("aarch64" if args.abi == "arm64-v8a" else "armv7a") + f"-linux-androideabi{API}"
     architecture = [] if args.abi == "arm64-v8a" else ARM32_FLAGS
-    for flags in (COMMON, GENERATED_FLAGS, HOST_FLAGS, MOJO_FLAGS):
+    for flags in (COMMON, GENERATED_FLAGS, HOST_FLAGS):
         flags[0] = "--target=" + TARGET
         flags.extend(architecture)
     out = ROOT / (f"build/{args.abi}-shared" if args.shared else f"build/{args.abi}-shell")
     objects_dir = out / "objects"
     objects_dir.mkdir(parents=True, exist_ok=True)
     generated = [] if args.host_only else generated_sources()
-    jobs = generated + host_sources(args.shared) + mojo_sources()
+    jobs = generated + host_sources(args.shared)
     header_paths = list((ROOT / "app/native").rglob("*.h"))
     header_paths += list((ROOT / "reference/mojoshader").rglob("*.h"))
     header_paths += list((ROOT / "reference/dlmalloc").rglob("*.c"))
@@ -127,6 +118,8 @@ def main():
             hasher.update(script_include.read_bytes())
         if source.name == "grief_tv.c":
             hasher.update((source.parent / "grief_tv_kernel.inc").read_bytes())
+        if source.name == "gsr.c":
+            hasher.update((source.parent / "gsr_shaders.inc").read_bytes())
         hasher.update(header_hash.encode())
         hasher.update(compiler_hash.encode())
         hasher.update("\0".join(flags).encode())

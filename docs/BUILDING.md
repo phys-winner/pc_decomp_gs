@@ -1,9 +1,9 @@
-# Building version 1.0
+# Building version 1.1
 
 The current build scripts target **Windows with PowerShell**, Python 3.11+,
-JDK 24, Android SDK platform 37, build-tools 37.0.0 (36.1.0 fallback) and
-Android NDK **27.2.12479018**. Platform 36 is a compile-time fallback;
-the manifest still targets API 37. No Gradle download is required.
+JDK 24, Android SDK platform 37.2, build-tools 37.0.0 and
+Android NDK **27.2.12479018**. The manifest still targets API 37.
+No Gradle download is required.
 
 Install the Python dependencies:
 
@@ -13,20 +13,25 @@ python -m pip install -r requirements.txt
 
 ## External dependencies
 
-Get the three Git submodules at the revisions recorded in this repository,
-then apply the port's pcrecomp and MojoShader fixes once in those clean checkouts:
+Get the Git submodules at the revisions recorded in this repository,
+then apply the port's pcrecomp fix once in that clean checkout:
 
 ```powershell
 git submodule update --init
 git -C reference/pcrecomp apply ../../patches/pcrecomp/port-fixes.patch
-git -C reference/mojoshader apply ../../patches/mojoshader/port-fixes.patch
 ```
 
+The Android host does not compile MojoShader. Its `.c` sources are removed
+from this checkout and are not in the link. `mojoshader.h` and
+`mojoshader_effects.h` stay because `app/native/host/d3d9_internal.h` includes
+them. Do not apply `patches/mojoshader/port-fixes.patch`; it edits those
+removed translator sources. A submodule update that restores the `.c` files
+does not put them back into the build.
+
 `dependencies.json` records URLs, revisions and patch paths. The pcrecomp
-patch preserves the FSINCOS fix and regression; the MojoShader patch preserves
-the port's shader adaptations. The submodules deliberately ignore working-tree
-changes in the parent status because these patches are applied locally.
-Before updating upstream revisions, review and revalidate the patches.
+patch preserves the FSINCOS fix and regression. The submodules deliberately
+ignore working-tree changes in the parent status because that patch is applied
+locally. Before updating upstream revisions, review and revalidate the patch.
 
 Download dlmalloc separately and check its pinned SHA-256 before installing it:
 

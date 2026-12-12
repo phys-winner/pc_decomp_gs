@@ -23,7 +23,9 @@
     "cell": "#33283D",
     "accent": "#E0A9D4",
     "accentDark": "#8C5B88",
-    "primaryFill": "#825578",
+    "primaryFill": "#4A2948",
+    "playGlow": "#E0A9D4",
+    "playParticles": "#FADFF6",
     "text": "#F4EAF4",
     "muted": "#B9A9BD",
     "error": "#FF9A9A",
@@ -37,6 +39,23 @@
     ]
   },
   "options": [
+    {
+      "key": "adpf",
+      "type": "bool",
+      "default": "1",
+      "title": {
+        "en": "Performance hints (ADPF)",
+        "ru": "Подсказки производительности (ADPF)",
+        "de": "Leistungshinweise (ADPF)",
+        "pl": "Wskazówki wydajności (ADPF)"
+      },
+      "hint": {
+        "en": "Reports frame work to Android performance hints on supported devices. Turn off if the device overheats or frame times become unstable. Applies at the next game start.",
+        "ru": "Передаёт Android время работы кадра через ADPF на поддерживаемых устройствах. Выключите при перегреве или нестабильном времени кадров. Применяется при следующем запуске игры.",
+        "de": "Meldet die Bildarbeitszeit an Android auf unterstützten Geräten. Bei Überhitzung oder unruhigen Bildzeiten ausschalten. Gilt ab dem nächsten Spielstart.",
+        "pl": "Przekazuje Androidowi czas pracy klatki na obsługiwanych urządzeniach. Wyłącz przy przegrzewaniu lub niestabilnym czasie klatek. Działa od następnego uruchomienia gry."
+      }
+    },
     {
       "key": "large_address_aware",
       "type": "bool",

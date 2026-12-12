@@ -171,7 +171,7 @@ static GLuint program(int mode)
     U(flip, "flip_y"); U(source_size, "source_size"); U(texture_size, "texture_size");
     U(outscale, "outscale"); U(sharp, "sharp");
 #undef U
-    glUseProgram(id);
+    d3d_gl_use_program(id);
     glUniform1i(u->image, 0);
     programs[mode] = id;
     return id;
@@ -189,7 +189,7 @@ static int ensure_intermediate(int w, int h)
     glBindTexture(GL_TEXTURE_2D, intermediate);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glGenFramebuffers(1, &intermediate_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, intermediate_fbo);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, intermediate_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, intermediate, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
         glDeleteTextures(1, &intermediate);
@@ -223,7 +223,7 @@ static void draw_pass(int mode, GLuint texture, int source_w, int source_h, int 
     float source_left, float source_right)
 {
     locations *u = &uniforms[mode];
-    glUseProgram(programs[mode]);
+    d3d_gl_use_program(programs[mode]);
     glViewport(0, 0, target_w, target_h);
     glUniform4f(u->dest, (float)dx, (float)dy, (float)(dx + dw), (float)(dy + dh));
     glUniform4f(u->source, source_left, 0, source_right, (float)source_h);
@@ -271,21 +271,21 @@ int d3d_present_filtered(d3d_surface *surface, int source_w, int sw, int sh,
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     if (fsr) {
         if (!ensure_intermediate(sw, sh)) return 0;
-        glBindFramebuffer(GL_FRAMEBUFFER, intermediate_fbo);
+        d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, intermediate_fbo);
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         draw_pass(P_EASU, texture, source_w, surface->height, surface->width, surface->height,
             sw, sh, dx, dy, dw, dh, 0, 0, 0, (float)source_w);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, 0);
         /* EASU already placed the image and its bars in display coordinates. */
         draw_pass(P_RCAS, intermediate, sw, sh, sw, sh, sw, sh, 0, 0, sw, sh, 1, fsr1_rcas_con(1.0f), 0, (float)sw);
     } else {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, 0);
         draw_pass(easu, texture, source_w, surface->height, surface->width, surface->height,
             sw, sh, dx, dy, dw, dh, 1, 0, 0, (float)source_w);
     }
     glBindSampler(0, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, 0);
     if (last_filter != filter) {
         static const char *names[] = { "bilinear", "FSR 1.0 EASU+RCAS", "sharp pixels", "bicubic" };
         void_log("[present] filter: %s", names[filter]);
@@ -319,7 +319,7 @@ void d3d_present_widescreen(int sw, int sh, int dx, int dy, int dw, int dh)
     prepare_quad();
     float left, right;
     widescreen_source_span(sw, dh, artwork_width, artwork_height, &left, &right);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    d3d_gl_bind_framebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);

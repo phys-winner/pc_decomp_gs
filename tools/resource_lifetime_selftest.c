@@ -4,9 +4,10 @@ static unsigned char test_memory[8 * 1024 * 1024];
 #define VOID_GUEST_BASE ((uintptr_t)test_memory)
 #include "../app/native/host/com.c"
 #define IID_IUnknown IID_DSoundIUnknown
-#include "../app/native/host/dsound.c"
+#include "../app/native/host/grief_audio.c"
 #undef IID_IUnknown
 #include "../app/native/host/threads.c"
+#include "../app/native/host/audio_mix.c"
 static int record_timer_thread(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 #define pthread_create record_timer_thread
 #include "../app/native/host/system.c"
@@ -37,6 +38,11 @@ static int record_timer_thread(pthread_t *thread, const pthread_attr_t *attr,
     *thread = timer_workers[index];
     return result;
 }
+
+/* Census hooks live in d3d_callers.c. This test leaves the census off. */
+int void_d3d_callers;
+void void_d3d_count_create(const char *name) { (void)name; }
+void void_d3d_note_com(const char *method, void *pc) { (void)method; (void)pc; }
 
 void void_log(const char *fmt, ...) { (void)fmt; }
 _Noreturn void void_fatal(const char *fmt, ...) { (void)fmt; abort(); }
@@ -97,46 +103,55 @@ recomp_func_t void_resolve(uint32_t va)
     assert(va == 0x12345678); return guest_worker;
 }
 
-static void this_argument(uint32_t guest)
-{ g_esp = 0x1000; MEM32(g_esp + 4) = guest; }
-
-static dsbuf_t *new_buffer(int primary)
+static uint32_t make_desc(int primary)
 {
-    dsbuf_t *b = calloc(1, sizeof *b);
-    b->primary = primary;
-    b->flags = DSBCAPS_CTRL3D;
-    if (!primary) { b->size = 1024; b->data = void_galloc(b->size); }
-    void_com_wrap(&b->com, &buffer_class, 0);
-    b->com.destroy = buffer_destroy;
-    b->next = buffers; buffers = b;
-    return b;
+    memset(GPTR(0x3000), 0, 36);
+    MEM32(0x3000) = 36;
+    MEM32(0x3004) = primary ? DSBCAPS_PRIMARYBUFFER : DSBCAPS_CTRL3D;
+    if (!primary) {
+        MEM32(0x3008) = 1024;
+        memset(GPTR(0x3100), 0, 18);
+        MEM16(0x3100) = 1;
+        MEM16(0x3102) = 1;
+        MEM32(0x3104) = 44100;
+        MEM32(0x3108) = 44100;
+        MEM16(0x310C) = 1;
+        MEM16(0x310E) = 8;
+        MEM32(0x3010) = 0x3100;
+    }
+    return 0x3000;
 }
 
 static void audio_cycle(int primary, int owner_first)
 {
-    dsbuf_t *b = new_buffer(primary);
-    uint32_t base = b->com.guest;
+    assert(grief_audio_create_buffer(make_desc(primary), 0x3200) == 0);
+    uint32_t base = MEM32(0x3200);
+    assert(base && MEM32(base) != 0);
     memcpy(GPTR(0x2000), primary ? IID_IDirectSound3DListener : IID_IDirectSound3DBuffer, 16);
-    assert(buffer_query(b, 0x2000, 0x2010) == 0);
+    assert(grief_audio_query(base, 0x2000, 0x2010) == 0);
     uint32_t facet = MEM32(0x2010);
-    this_argument(facet);
-    assert((primary ? lst_AddRef_impl() : d3b_AddRef_impl()) == 3);
-    assert((primary ? lst_Release_impl() : d3b_Release_impl()) == 2);
+    assert(facet && MEM32(facet) != 0 && facet != base);
+    assert(grief_audio_addref(facet) == 3);
+    assert(grief_audio_release(facet) == 2);
     uint32_t notify = 0;
     if (!primary) {
         memcpy(GPTR(0x2000), IID_IDirectSoundNotify, 16);
-        assert(buffer_query(b, 0x2000, 0x2010) == 0);
+        assert(grief_audio_query(base, 0x2000, 0x2010) == 0);
         notify = MEM32(0x2010);
+        assert(notify && MEM32(notify) != 0);
     }
-    if (owner_first) { this_argument(base); assert(dsb_Release_impl() != 0); }
-    this_argument(facet);
-    if (primary) lst_Release_impl(); else d3b_Release_impl();
-    if (notify) { this_argument(notify); ntf_Release_impl(); }
-    if (!owner_first) { this_argument(base); assert(dsb_Release_impl() == 0); }
-    assert(!buffers);
+    if (owner_first) assert(grief_audio_release(base) != 0);
+    grief_audio_release(facet);
+    if (notify) grief_audio_release(notify);
+    if (!owner_first) assert(grief_audio_release(base) == 0);
+    assert(grief_audio_release(base) == 0);
+    assert(grief_audio_live_buffers() == 0 && !buffers);
     for (unsigned i = 1; i < MAX_OBJECTS; ++i) assert(!objects[i]);
-    assert(MEM32(base) == 0 && MEM32(facet) == 0);
-    if (notify) assert(MEM32(notify) == 0);
+    /* Final release keeps the poison header. The game loads that vtable on
+     * the next instruction. A second release is a no-op, not a silent COM call. */
+    assert(MEM32(base) != 0 && MEM32(facet) != 0);
+    if (notify) assert(MEM32(notify) != 0);
+    grief_audio_test_reclaim();
 }
 
 static void thread_cycle(int close_first)

@@ -2,7 +2,7 @@
 
 Static recompilation of Grief Syndrome for Android, with ARM64/ARM32 support, touch controls, widescreen rendering and LAN co-op.
 
-**Version: 1.0** · [Download](https://github.com/phys-winner/pc_decomp_gs/releases/tag/v1.0) · [Release notes](CHANGELOG.md) · [Build instructions](docs/BUILDING.md)
+**Version: 1.1** · [Published release: 1.0](https://github.com/phys-winner/pc_decomp_gs/releases/tag/v1.0) · [Release notes](CHANGELOG.md) · [Build instructions](docs/BUILDING.md)
 
 An unofficial Android port of Grief Syndrome. The original Windows PE32
 executable is statically recompiled from x86 to C, then built for ARM.
@@ -53,7 +53,7 @@ are stored in `/sdcard/GriefSyndrome/userdata`. For LAN, connect the devices to
 the same Wi-Fi network: one player creates a room, the others join, then the
 host starts the game.
 
-Port version `1.0` and original EXE version `1.00` refer to different components.
+Port version `1.1` and original EXE version `1.00` refer to different components.
 Original EXE/DLL/DAT files, APK builds, signing keys and local logs are excluded
 from the source repository. The APK and optional widescreen ZIP are distributed
 as release attachments.

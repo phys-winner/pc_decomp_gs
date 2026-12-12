@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "host.h"
 #include <errno.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -14,6 +15,7 @@ void void_process_exit(uint32_t code, int run_detach)
         exiting = 1;
         void_modules_detach_all(1);
     }
+    void_d3d_callers_flush();
     void_log("[grief] process exit %u", code);
     void_log_flush();
 #ifdef VOID_ANDROID_APP
@@ -30,6 +32,13 @@ int void_game_main(const char *game, const char *data, const char *images, int s
     char log_path[1024];
     snprintf(log_path, sizeof log_path, "%s/griefsyndrome.log", data);
     void_log_open(log_path);
+#ifdef VOID_ANDROID_APP
+    if (void_verbose) {
+        const char *flag = getenv("GRIEF_VERBOSE");
+        if (flag && flag[0] == '1') void_log("[perf-flags] GRIEF_VERBOSE=%s", flag);
+        else void_log("[verbose] file debug log on");
+    }
+#endif
     void_log("[grief] static host: game=%s data=%s images=%s", game, data, images);
     if (!void_guest_reserve()) return 65;
     void_threads_init();

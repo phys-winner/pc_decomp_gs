@@ -15,6 +15,16 @@
 #define D3DX "d3dx9_43.dll"
 #define D3DXERR_INVALIDDATA 0x88760B59u
 
+#ifdef GSR_NO_LEGACY
+static uint32_t gsr_legacy_fatal(const char *name)
+{
+    void_log("[gsr] FATAL legacy entry %s", name);
+    return 0x80004001u;
+}
+uint32_t gsr_create_texture_guest(int w, int h, uint32_t format, uint32_t usage, int cube, uint32_t *guest);
+uint32_t gsr_create_texture_from_memory(const uint8_t *data, uint32_t size, int cube, uint32_t *guest);
+#endif
+
 /* ============================================================ ID3DXBuffer */
 typedef struct { void_com_object com; uint32_t data, size; } dxbuffer_t;
 static void dxbuffer_destroy(void_com_object *o) { dxbuffer_t *b = (dxbuffer_t *)o; void_gfree(b->data); free(b); }
@@ -37,11 +47,15 @@ static uint32_t make_buffer(const void *data, uint32_t size)
     return guest;
 }
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateBuffer, 2) { return gsr_legacy_fatal("D3DXCreateBuffer"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateBuffer, 2)
 {
     MEM32(ARG(1)) = make_buffer(NULL, ARG(0));
     return D3D_OK;
 }
+#endif
 
 /* ================================================================ profiles */
 static uint32_t vs_profile, ps_profile;
@@ -394,19 +408,27 @@ static uint32_t make_ctable(uint32_t code)
     return guest;
 }
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXGetShaderConstantTable, 2) { return gsr_legacy_fatal("D3DXGetShaderConstantTable"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXGetShaderConstantTable, 2)
 {
     uint32_t t = make_ctable(ARG(0));
     MEM32(ARG(1)) = t;
     return t ? D3D_OK : D3DERR_INVALIDCALL;
 }
+#endif
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXGetShaderConstantTableEx, 3) { return gsr_legacy_fatal("D3DXGetShaderConstantTableEx"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXGetShaderConstantTableEx, 3)
 {
     uint32_t t = make_ctable(ARG(0));
     MEM32(ARG(2)) = t;
     return t ? D3D_OK : D3DERR_INVALIDCALL;
 }
+#endif
 
 /* Input semantics from dcl instructions on v# registers. */
 WINAPI_EXPORT(D3DX, D3DXGetShaderInputSemantics, 3)
@@ -438,6 +460,8 @@ WINAPI_EXPORT(D3DX, D3DXGetShaderInputSemantics, 3)
     MEM32(count_out) = n;
     return n <= capacity ? D3D_OK : D3DERR_MOREDATA;
 }
+
+uint32_t gsr_shader_semantics_body(void) { return D3DXGetShaderInputSemantics_impl(); }
 
 WINAPI_EXPORT(D3DX, D3DXGetShaderOutputSemantics, 3) { if (ARG(2)) MEM32(ARG(2)) = 0; return D3D_OK; }
 
@@ -516,6 +540,9 @@ static const void_fn txshader_methods[] = {
 };
 static void_com_class txshader_class = { "ID3DXTextureShader", 26, txshader_methods, 0 };
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateTextureShader, 2) { return gsr_legacy_fatal("D3DXCreateTextureShader"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateTextureShader, 2)
 {
     uint32_t code = ARG(0);
@@ -528,6 +555,7 @@ WINAPI_EXPORT(D3DX, D3DXCreateTextureShader, 2)
     MEM32(ARG(1)) = void_com_wrap(&t->com, &txshader_class, 0);
     return D3D_OK;
 }
+#endif
 
 static void tx_eval(int proc, const float in[3], float size, float out[4])
 {
@@ -656,6 +684,9 @@ static uint32_t tx_fill(d3d_texture *t, int proc)
     return D3D_OK;
 }
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXFillTextureTX, 2) { return gsr_legacy_fatal("D3DXFillTextureTX"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXFillTextureTX, 2)
 {
 #ifndef HOMM5_LEGACY_UI
@@ -664,7 +695,11 @@ WINAPI_EXPORT(D3DX, D3DXFillTextureTX, 2)
 #endif
     return tx_fill((d3d_texture *)void_com_host(ARG(0)), ((txshader_t *)void_com_host(ARG(1)))->proc);
 }
+#endif
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXFillCubeTextureTX, 2) { return gsr_legacy_fatal("D3DXFillCubeTextureTX"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXFillCubeTextureTX, 2)
 {
 #ifndef HOMM5_LEGACY_UI
@@ -673,6 +708,7 @@ WINAPI_EXPORT(D3DX, D3DXFillCubeTextureTX, 2)
 #endif
     return tx_fill((d3d_texture *)void_com_host(ARG(0)), ((txshader_t *)void_com_host(ARG(1)))->proc);
 }
+#endif
 
 /* Shader bytecode from the content-addressed cache <data>/shadercache, keyed
  * by everything the result depends on. A miss is recorded as a request for
@@ -769,6 +805,9 @@ static int shader_service(uint32_t src, uint32_t len, uint32_t defines, uint32_t
 
 /* D3DXCompileShader(src, len, defines, include, function, profile, flags,
  *                   ppShader, ppErrors, ppConstantTable) */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCompileShader, 10) { return gsr_legacy_fatal("D3DXCompileShader"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXCompileShader, 10)
 {
     uint32_t src = ARG(0), len = ARG(1), defines = ARG(2), include = ARG(3);
@@ -807,7 +846,11 @@ WINAPI_EXPORT(D3DX, D3DXCompileShader, 10)
     if (ARG(9)) MEM32(ARG(9)) = 0;
     return E_FAIL_;
 }
+#endif
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCompileShaderFromFileA, 9) { return gsr_legacy_fatal("D3DXCompileShaderFromFileA"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXCompileShaderFromFileA, 9)
 {
     char *file = void_astr_utf8(ARG(0));
@@ -818,10 +861,14 @@ WINAPI_EXPORT(D3DX, D3DXCompileShaderFromFileA, 9)
     if (ARG(8)) MEM32(ARG(8)) = 0;
     return E_FAIL_;
 }
+#endif
 
 /* D3DXAssembleShader(src, len, defines, include, flags, ppShader, ppErrors):
  * Microsoft's assembler through the shader cache; MojoShader's assembler only
  * when the cache cannot answer (it drops ps_3_0 input semantics). */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXAssembleShader, 7) { return gsr_legacy_fatal("D3DXAssembleShader"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXAssembleShader, 7)
 {
     uint32_t src = ARG(0), len = ARG(1), defines = ARG(2);
@@ -859,11 +906,15 @@ WINAPI_EXPORT(D3DX, D3DXAssembleShader, 7)
     MOJOSHADER_freeParseData(pd);
     return D3D_OK;
 }
+#endif
 
 /* D3DXDisassembleShader(code, colorcode, comments, ppDisassembly): Microsoft's
  * text through the shader cache, since games edit and reassemble it (request
  * "@disasm": the bytecode as source, the colour flag as flags, the comment
  * string as the one macro). MojoShader's disassembler only as a fallback. */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXDisassembleShader, 4) { return gsr_legacy_fatal("D3DXDisassembleShader"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXDisassembleShader, 4)
 {
     uint32_t code = ARG(0), out = ARG(3);
@@ -891,6 +942,7 @@ WINAPI_EXPORT(D3DX, D3DXDisassembleShader, 4)
     if (pd) MOJOSHADER_freeParseData(pd);
     return D3D_OK;
 }
+#endif
 
 /* ================================================================ textures */
 typedef struct {
@@ -1169,6 +1221,55 @@ static uint32_t dxvk_load_surface(void *dst, uint32_t dst_rect, void *src, uint3
 #endif
 
 /* Shared body of the texture loaders. `cube` selects cube textures. */
+/* Level 0 of a DDS for the COM-free gsr loader. Compressed launcher textures
+ * (H5TC) come back as GPU blocks; DXT is decoded to RGBA; 21/22 stay BGRA. */
+int gsr_image_level0(const uint8_t *data, uint32_t size, int *w, int *h, int *bgra,
+    uint32_t *compressed_internal, const void **bits, uint32_t *nbytes, void **owned)
+{
+    *w = *h = *bgra = 0;
+    *compressed_internal = 0;
+    *bits = NULL;
+    *nbytes = 0;
+    *owned = NULL;
+    dds_info info;
+    if (!data || !parse_dds(data, size, &info) || !info.width || !info.height) return 0;
+    *w = (int)info.width;
+    *h = (int)info.height;
+    if (info.native) {
+        if (!d3d_native_supported(info.native)) {
+            void_log("[gsr] converted texture %.4s is not supported", (const char *)&info.native->fourcc);
+            return 0;
+        }
+        uint32_t bytes = d3d_native_size(info.native, info.width, info.height);
+        if (info.data_offset + bytes > size) return 0;
+        *compressed_internal = info.native->internal;
+        *bits = data + info.data_offset;
+        *nbytes = bytes;
+        return 1;
+    }
+    const d3d_format *f = d3d_format_find(info.format);
+    if (!f || f->depth) return 0;
+    uint32_t pitch = d3d_format_pitch(f, info.width);
+    uint32_t bytes = pitch * d3d_format_rows(f, info.height);
+    if (info.data_offset + bytes > size) return 0;
+    int dxt = f->conv == CONV_DXT1 || f->conv == CONV_DXT3 || f->conv == CONV_DXT5;
+    int straight = f->d3d == 21 || f->d3d == 22;
+    if (!dxt && !straight) {
+        void_log("[gsr] DDS format %u is not uploaded", info.format);
+        return 0;
+    }
+    void *conv_owned = NULL;
+    size_t gl_size = 0;
+    const void *px = d3d_format_convert(f, data + info.data_offset, info.width, info.height, pitch,
+        &conv_owned, &gl_size, 0);
+    if (!px) return 0;
+    *bgra = straight;
+    *owned = conv_owned;
+    *bits = px;
+    *nbytes = info.width * info.height * 4;
+    return 1;
+}
+
 static uint32_t load_texture(uint32_t device, const uint8_t *data, uint32_t size, uint32_t width, uint32_t height,
     uint32_t mips, uint32_t usage, uint32_t format, uint32_t pool, uint32_t filter, uint32_t mipfilter,
     uint32_t srcinfo, uint32_t out, int cube)
@@ -1253,19 +1354,45 @@ done:
 
 /* D3DXCreateTextureFromFileInMemoryEx(device, data, size, w, h, mips, usage,
  *   format, pool, filter, mipfilter, colorkey, srcinfo, palette, texture) */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateTextureFromFileInMemoryEx, 15)
+{
+    const uint8_t *data = ARG(1) ? (const uint8_t *)GPTR(ARG(1)) : NULL;
+    dds_info info;
+    if (data && parse_dds(data, ARG(2), &info)) fill_image_info(ARG(12), &info);
+    uint32_t guest = 0;
+    uint32_t hr = gsr_create_texture_from_memory(data, ARG(2), 0, &guest);
+    if (ARG(14)) MEM32(ARG(14)) = guest;
+    return hr;
+}
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateTextureFromFileInMemoryEx, 15)
 {
     return load_texture(ARG(0), (const uint8_t *)GPTR(ARG(1)), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6), ARG(7), ARG(8),
         ARG(9), ARG(10), ARG(12), ARG(14), 0);
 }
+#endif
 
 /* D3DXCreateCubeTextureFromFileInMemoryEx(device, data, size, edge, mips,
  *   usage, format, pool, filter, mipfilter, colorkey, srcinfo, palette, cube) */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateCubeTextureFromFileInMemoryEx, 14)
+{
+    const uint8_t *data = ARG(1) ? (const uint8_t *)GPTR(ARG(1)) : NULL;
+    dds_info info;
+    if (data && parse_dds(data, ARG(2), &info)) fill_image_info(ARG(11), &info);
+    uint32_t guest = 0;
+    uint32_t hr = gsr_create_texture_from_memory(data, ARG(2), 1, &guest);
+    if (ARG(13)) MEM32(ARG(13)) = guest;
+    return hr;
+}
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateCubeTextureFromFileInMemoryEx, 14)
 {
     return load_texture(ARG(0), (const uint8_t *)GPTR(ARG(1)), ARG(2), ARG(3), ARG(3), ARG(4), ARG(5), ARG(6), ARG(7),
         ARG(8), ARG(9), ARG(11), ARG(13), 1);
 }
+#endif
 
 WINAPI_EXPORT(D3DX, D3DXGetImageInfoFromFileInMemory, 3)
 {
@@ -1306,6 +1433,21 @@ WINAPI_EXPORT(D3DX, D3DXGetImageInfoFromFileW, 2)
 
 /* D3DXCreateTextureFromFileExW(device, file, w, h, mips, usage, format, pool,
  *   filter, mipfilter, colorkey, srcinfo, palette, texture) */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateTextureFromFileExW, 14)
+{
+    uint32_t size = 0;
+    uint8_t *data = read_guest_path(ARG(1), 1, &size);
+    if (!data) return D3DERR_NOTFOUND;
+    dds_info info;
+    if (parse_dds(data, size, &info)) fill_image_info(ARG(11), &info);
+    uint32_t guest = 0;
+    uint32_t hr = gsr_create_texture_from_memory(data, size, 0, &guest);
+    free(data);
+    if (ARG(13)) MEM32(ARG(13)) = guest;
+    return hr;
+}
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateTextureFromFileExW, 14)
 {
     uint32_t size;
@@ -1315,9 +1457,25 @@ WINAPI_EXPORT(D3DX, D3DXCreateTextureFromFileExW, 14)
     free(data);
     return hr;
 }
+#endif
 
 /* D3DXCreateCubeTextureFromFileExW(device, file, edge, mips, usage, format,
  *   pool, filter, mipfilter, colorkey, srcinfo, palette, cube) */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateCubeTextureFromFileExW, 13)
+{
+    uint32_t size = 0;
+    uint8_t *data = read_guest_path(ARG(1), 1, &size);
+    if (!data) return D3DERR_NOTFOUND;
+    dds_info info;
+    if (parse_dds(data, size, &info)) fill_image_info(ARG(10), &info);
+    uint32_t guest = 0;
+    uint32_t hr = gsr_create_texture_from_memory(data, size, 1, &guest);
+    free(data);
+    if (ARG(12)) MEM32(ARG(12)) = guest;
+    return hr;
+}
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateCubeTextureFromFileExW, 13)
 {
     uint32_t size;
@@ -1327,7 +1485,11 @@ WINAPI_EXPORT(D3DX, D3DXCreateCubeTextureFromFileExW, 13)
     free(data);
     return hr;
 }
+#endif
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXFilterTexture, 4) { return gsr_legacy_fatal("D3DXFilterTexture"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXFilterTexture, 4)
 {
 #ifndef HOMM5_LEGACY_UI
@@ -1347,6 +1509,7 @@ WINAPI_EXPORT(D3DX, D3DXFilterTexture, 4)
     d3d_generate_mips(t);
     return D3D_OK;
 }
+#endif
 
 static uint32_t check_requirements(uint32_t w, uint32_t h, uint32_t levels, uint32_t format, int cube)
 {
@@ -1368,6 +1531,9 @@ WINAPI_EXPORT(D3DX, D3DXCheckTextureRequirements, 7) { return check_requirements
 WINAPI_EXPORT(D3DX, D3DXCheckCubeTextureRequirements, 6) { return check_requirements(ARG(1), 0, ARG(2), ARG(4), 1); }
 
 /* Heroes calls this with A8R8G8B8, width*4 pitch, no palettes/key and FILTER_NONE. */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromMemory, 10) { return gsr_legacy_fatal("D3DXLoadSurfaceFromMemory"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromMemory, 10)
 {
     VLOG("[d3dx] LoadSurfaceFromMemory dst %08X src %08X format %u pitch %u filter %u",
@@ -1465,8 +1631,12 @@ WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromMemory, 10)
     VLOG("[d3dx] LoadSurfaceFromMemory result %d", ok);
     return ok ? D3D_OK : D3DERR_INVALIDCALL;
 }
+#endif
 
 /* D3DXLoadSurfaceFromSurface(dst, dstpal, dstrect, src, srcpal, srcrect, filter, colorkey) */
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromSurface, 8) { return gsr_legacy_fatal("D3DXLoadSurfaceFromSurface"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromSurface, 8)
 {
     VLOG("[d3dx] LoadSurfaceFromSurface dst %08X src %08X filter %u", ARG(0), ARG(3), ARG(6));
@@ -1510,6 +1680,7 @@ WINAPI_EXPORT(D3DX, D3DXLoadSurfaceFromSurface, 8)
     }
     return D3D_OK;
 }
+#endif
 
 /* ================================================================== fonts */
 typedef struct { void_com_object com; uint32_t height, device; } font_t;
@@ -1558,10 +1729,14 @@ uint32_t d3dx_font_create(uint32_t device, uint32_t height, uint32_t out)
     return D3D_OK;
 }
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateFontA, 12) { return gsr_legacy_fatal("D3DXCreateFontA"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateFontA, 12)
 {
     return d3dx_font_create(ARG(0), ARG(1), ARG(11));
 }
+#endif
 
 /* ================================================================== lines */
 typedef struct { void_com_object com; float width; uint32_t device; } line_t;
@@ -1599,6 +1774,9 @@ static const void_fn line_methods[] = {
 };
 static void_com_class line_class = { "ID3DXLine", 20, line_methods, 0 };
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateLine, 2) { return gsr_legacy_fatal("D3DXCreateLine"); }
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateLine, 2)
 {
     line_t *l = (line_t *)calloc(1, sizeof *l);
@@ -1607,6 +1785,7 @@ WINAPI_EXPORT(D3DX, D3DXCreateLine, 2)
     MEM32(ARG(1)) = void_com_wrap(&l->com, &line_class, 0);
     return D3D_OK;
 }
+#endif
 
 /* ============================================================ math helpers */
 WINAPI_EXPORT(D3DX, D3DXMatrixTranslation, 4)
@@ -1620,20 +1799,51 @@ WINAPI_EXPORT(D3DX, D3DXMatrixTranslation, 4)
     return ARG(0);
 }
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateTextureFromFileInMemory, 4)
+{
+    const uint8_t *data = ARG(1) ? (const uint8_t *)GPTR(ARG(1)) : NULL;
+    uint32_t guest = 0;
+    uint32_t hr = gsr_create_texture_from_memory(data, ARG(2), 0, &guest);
+    if (ARG(3)) MEM32(ARG(3)) = guest;
+    return hr;
+}
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateTextureFromFileInMemory, 4)
 {
     return load_texture(ARG(0), (const uint8_t *)GPTR(ARG(1)), ARG(2),
         D3DX_DEFAULT_, D3DX_DEFAULT_, D3DX_DEFAULT_, 0, 0, D3DPOOL_MANAGED,
         D3DX_DEFAULT_, D3DX_DEFAULT_, 0, ARG(3), 0);
 }
+#endif
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateCubeTextureFromFileInMemory, 4)
+{
+    const uint8_t *data = ARG(1) ? (const uint8_t *)GPTR(ARG(1)) : NULL;
+    uint32_t guest = 0;
+    uint32_t hr = gsr_create_texture_from_memory(data, ARG(2), 1, &guest);
+    if (ARG(3)) MEM32(ARG(3)) = guest;
+    return hr;
+}
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateCubeTextureFromFileInMemory, 4)
 {
     return load_texture(ARG(0), (const uint8_t *)GPTR(ARG(1)), ARG(2),
         D3DX_DEFAULT_, D3DX_DEFAULT_, D3DX_DEFAULT_, 0, 0, D3DPOOL_MANAGED,
         D3DX_DEFAULT_, D3DX_DEFAULT_, 0, ARG(3), 1);
 }
+#endif
 
+#ifdef GSR_NO_LEGACY
+WINAPI_EXPORT(D3DX, D3DXCreateTexture, 8)
+{
+    uint32_t guest = 0;
+    uint32_t hr = gsr_create_texture_guest((int)ARG(1), (int)ARG(2), ARG(5), ARG(4), 0, &guest);
+    if (ARG(7)) MEM32(ARG(7)) = guest;
+    return hr;
+}
+#else
 WINAPI_EXPORT(D3DX, D3DXCreateTexture, 8)
 {
     d3d_texture *t = d3d_texture_new(g_d3d_device, D3DRTYPE_TEXTURE,
@@ -1655,10 +1865,16 @@ WINAPI_EXPORT(D3DX, D3DXCreateTexture, 8)
     }
     return D3D_OK;
 }
+#endif
 
 /* ======================================================= unsupported tools */
+#ifdef GSR_NO_LEGACY
+#define D3DX_UNSUPPORTED(name, nargs) \
+    WINAPI_EXPORT(D3DX, name, nargs) { void_log("[gsr] FATAL legacy entry " #name); return 0x80004001u; }
+#else
 #define D3DX_UNSUPPORTED(name, nargs) \
     WINAPI_EXPORT(D3DX, name, nargs) { void_log("[d3dx] " #name " is not available (caller %08X)", g_cur_func); return E_NOTIMPL_; }
+#endif
 
 D3DX_UNSUPPORTED(D3DXSaveTextureToFileA, 4)
 D3DX_UNSUPPORTED(D3DXSaveTextureToFileW, 4)

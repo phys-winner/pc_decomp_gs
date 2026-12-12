@@ -9,20 +9,23 @@ original terms. This file does not grant rights to original game code or data.
 | Component | Version or provenance | License and retained notice |
 | --- | --- | --- |
 | pcrecomp | `904ac3129d0c9d05efbeec19a1dce6abbe7f5d26` | MIT; [LICENSE](reference/pcrecomp/LICENSE), copyright 2026 sp00nz |
-| MojoShader | Git submodule at `cf2661bcb55d9a8732e86f79922592d7efdf5383`, with a separate port patch | Zlib; [LICENSE.txt](reference/mojoshader/LICENSE.txt), copyright 2008-2024 Ryan C. Gordon |
 | dlmalloc | 2.8.6, relicensed in 2023 | MIT-0; full notice at the top of [malloc.c](reference/dlmalloc/malloc.c), copyright 2023 Doug Lea |
 | MinGW-w64 DirectX headers | Git submodule at `9df86f2341616ef1888ae59919feaa6d4fad693d`, used by the optional Windows effect oracle | LGPL-2.1-or-later and individual file notices; [README](reference/dxvk/include/native/directx/README.md), [COPYING](reference/dxvk/include/native/directx/COPYING.MinGW-w64.txt) |
 | AMD FidelityFX Super Resolution 1.0 | GLSL ES adaptation of EASU/RCAS, upstream `v1.20210629` | MIT; full AMD notice and adaptation details in [fsr1.h](app/native/host/fsr1.h), copyright 2021 Advanced Micro Devices, Inc. |
 | NFSU2 x87 window algorithm | Adapted from patch 0014 by sistemas3cecasem | MIT-derived runtime algorithm; [original patch and attribution](patches/pcrecomp/README.md) |
+| stb_vorbis | 1.25, Sean Barrett, vendored unmodified at [stb_vorbis.c](app/native/third_party/stb_vorbis/stb_vorbis.c) | Public domain (Unlicense) or MIT, at the user's choice; copyright 2017 Sean Barrett. The license text is at the end of the vendored file |
 
 The pcrecomp MIT notice also applies to derived portions of the lifter in
 `tools/` and runtime in `app/native/runtime/`. Local adaptations of the host
 and lifter were reused from this project's existing The Void and homm5 ports;
 those external checkouts are not needed to build this repository.
 
-MojoShader's local extensions include legacy shader instructions and effect
-handling. These altered sources must not be represented as an unmodified
-upstream release. Source notices remain in the external source trees.
+MojoShader (zlib, copyright 2008-2024 Ryan C. Gordon, submodule
+`cf2661bcb55d9a8732e86f79922592d7efdf5383`) is not compiled or linked and is
+not part of the APK. The implementation `.c` sources are removed. The headers
+`reference/mojoshader/mojoshader.h` and `mojoshader_effects.h` remain because
+`app/native/host/d3d9_internal.h` includes them. `patches/mojoshader/port-fixes.patch`
+records edits to the removed translator and is not applied.
 
 The shared Android launcher is an external project dependency selected through
 `PORT_LAUNCHER`, `android/launcher` or `../launcher`, following the sibling ports.
@@ -32,7 +35,8 @@ Its provenance and reference source digest are recorded in
 Initialize the submodules and supply dlmalloc as described in
 [docs/BUILDING.md](docs/BUILDING.md#external-dependencies). The external license
 links above resolve after dependency setup. Port changes are retained in
-`patches/pcrecomp/port-fixes.patch` and `patches/mojoshader/port-fixes.patch`.
+`patches/pcrecomp/port-fixes.patch`. The MojoShader patch is a record of the
+removed translator and is not applied.
 
 ## Development tools
 

@@ -112,7 +112,8 @@ typedef struct void_regs {
     double st[8];
     int64_t st_i64[8];
     int fp_top, fpu_cmp;
-    uint16_t fpu_cw;
+    uint16_t fpu_cw, fpu_sw, fpu_tw;
+    unsigned fpu_top_bias;
     uint64_t fp_round_mask, fp_store_mask;   /* of fpu_cw (fp_cw_masks) */
     uint64_t mm[8];
     xmm_t xmm[8];
@@ -196,10 +197,31 @@ const void_shim *void_shim_find(const char *dll, const char *name, uint32_t ordi
 /* Arguments as the callee sees them: [esp] is the return address. */
 #define ARG(i) MEM32(g_esp + 4u + 4u * (uint32_t)(i))
 
+/* 0 until void_d3d_callers_init reads VOID_D3D_CALLERS once. Host D3D entry
+ * points test it with one not-taken branch; non-d3d exports fold the test out. */
+extern int void_d3d_callers;
+void void_d3d_callers_init(void);
+void void_d3d_note_com(const char *method, void *return_pc);
+void void_d3d_note_export(const char *dll, const char *name, void *return_pc);
+void void_d3d_callers_flush(void);
+/* One objects-created line at the first present after 600 frames, both modes. */
+void void_d3d_callers_log_objects_once(uint32_t frame);
+/* 0 until void_d3d_census_init reads VOID_D3D_CENSUS once. */
+extern int void_d3d_census;
+void void_d3d_census_init(void);
+int void_guest_image(uint32_t va);
+
+/* True for d3d9.dll and d3dx9_*.dll string literals, so the export wrapper's
+ * caller hook disappears from every other DLL at -O2. */
+#define VOID_D3D_DLL(s) ((s)[0] == 'd' && (s)[1] == '3' && (s)[2] == 'd')
+
 /* stdcall export returning EAX, popping nargs dwords. */
 #define WINAPI_EXPORT(dll, name, nargs) \
     static uint32_t name##_impl(void); \
-    static void name##_entry(void) { uint32_t _r = name##_impl(); g_eax = _r; g_esp += 4u + 4u * (nargs); } \
+    static void name##_entry(void) { \
+        if (__builtin_expect(void_d3d_callers != 0, 0) && VOID_D3D_DLL(dll)) \
+            void_d3d_note_export(dll, #name, __builtin_return_address(0)); \
+        uint32_t _r = name##_impl(); g_eax = _r; g_esp += 4u + 4u * (nargs); } \
     static const void_shim name##_shim VOID_SHIM_SECTION = { dll, #name, 0, name##_entry }; \
     static uint32_t name##_impl(void)
 
